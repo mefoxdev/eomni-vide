@@ -20,10 +20,7 @@ fn main() -> ExitCode {
             }
         },
         Some("--version") => {
-            println!(
-                "omnid {} (protocol {VERSION})",
-                env!("CARGO_PKG_VERSION")
-            );
+            println!("omnid {} (protocol {VERSION})", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
@@ -110,13 +107,17 @@ mod tests {
         let (result, answers) = talk(&[HELLO, unknown, known]);
         result.unwrap();
         assert_eq!(answers[0], HELLO);
-        assert!(matches!(&answers[1], Message::Failed { id: 1, error } if error.contains("no such action")));
+        assert!(
+            matches!(&answers[1], Message::Failed { id: 1, error } if error.contains("no such action"))
+        );
         assert!(matches!(&answers[2], Message::Failed { id: 2, .. }));
     }
 
     #[test]
     fn another_version_is_refused() {
-        let (result, _) = talk(&[Message::Hello { version: VERSION + 1 }]);
+        let (result, _) = talk(&[Message::Hello {
+            version: VERSION + 1,
+        }]);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
     }
 }

@@ -18,6 +18,7 @@ image.workspace = true
 omni-daemon.workspace = true
 omni-term.workspace = true
 parking_lot.workspace = true
+unicode-width.workspace = true
 
 [lints]
 workspace = true

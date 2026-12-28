@@ -224,7 +224,9 @@ impl<T: Clone + Default + Eq + Hash> Table<T> {
     pub fn collect(&mut self, used: &[bool]) {
         let is_used = |id: u32| id == 0 || used.get(id as usize) == Some(&true);
         self.index.retain(|_, id| is_used(*id));
-        self.free = (1..self.items.len() as u32).filter(|id| !is_used(*id)).collect();
+        self.free = (1..self.items.len() as u32)
+            .filter(|id| !is_used(*id))
+            .collect();
         for &id in &self.free {
             self.items[id as usize] = T::default();
         }

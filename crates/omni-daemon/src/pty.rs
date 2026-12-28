@@ -146,7 +146,8 @@ mod tests {
 
     #[test]
     fn control_c_reaches_the_program() {
-        let mut pty = shell("trap 'echo caught; exit 0' INT; echo ready; while :; do sleep 0.05; done");
+        let mut pty =
+            shell("trap 'echo caught; exit 0' INT; echo ready; while :; do sleep 0.05; done");
         let mut reader = pty.reader().unwrap();
         let mut buffer = [0; 64];
         let n = reader.read(&mut buffer).unwrap();
@@ -161,7 +162,7 @@ mod tests {
         let pty = shell("echo ready; exec sleep 100");
         let mut reader = pty.reader().unwrap();
         let mut buffer = [0; 64];
-        reader.read(&mut buffer).unwrap();
+        assert_eq!(reader.read(&mut buffer).unwrap(), b"ready\r\n".len());
         drop(pty);
         assert_eq!(reader.read(&mut buffer).unwrap(), 0);
     }

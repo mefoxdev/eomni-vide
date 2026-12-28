@@ -357,8 +357,9 @@ impl Parser {
 fn text_end(bytes: &[u8]) -> usize {
     let is_text = |b: u8| b >= 0x20 && b != DEL;
     // whole blocks first: the compiler turns this into vector instructions
-    let blocks = bytes.chunks_exact(32);
+    let (blocks, _) = bytes.as_chunks::<32>();
     let good = blocks
+        .iter()
         .take_while(|block| block.iter().fold(true, |ok, &b| ok & is_text(b)))
         .count();
     let start = good * 32;
@@ -416,7 +417,10 @@ mod tests {
             ["\"hi, мир 漢", "^0d", "^0a"]
         );
         let long = "x".repeat(100);
-        assert_eq!(parse(format!("{long}\t").as_bytes()), [&format!("\"{long}"), "^09"]);
+        assert_eq!(
+            parse(format!("{long}\t").as_bytes()),
+            [&format!("\"{long}"), "^09"]
+        );
     }
 
     #[test]

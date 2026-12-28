@@ -14,6 +14,8 @@ use omni_term::terminal::{CursorShape, Terminal};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
@@ -40,6 +42,8 @@ pub struct Frame {
     lines: Vec<(Point<Pixels>, Pixels, Underline, Hsla)>,
     outline: Option<(Bounds<Pixels>, Hsla)>,
     pub cursor: Option<Bounds<Pixels>>,
+    /// Some characters are still to be found in the fonts.
+    pub unfinished: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +69,14 @@ pub struct Painter {
     /// For each of the four variants of the font.
     known: [HashMap<Text, Rc<[Piece]>>; 4],
     ascii: [Vec<Option<Rc<[Piece]>>>; 4],
+    /// Time this frame has spent on characters not seen before.
+    searched: Duration,
 }
+
+/// Looking through all fonts for a character none of them has takes tens of
+/// milliseconds: what is over this is left for the next frame, so that a mess
+/// of rare characters cannot stop the window.
+const SEARCH_AT_MOST: Duration = Duration::from_millis(5);
 
 /// What to show and how.
 pub struct View<'a> {
@@ -86,6 +97,7 @@ impl Painter {
             metrics: None,
             known: Default::default(),
             ascii: std::array::from_fn(|_| vec![None; 128]),
+            searched: Duration::ZERO,
         }
     }
 
@@ -117,17 +129,28 @@ impl Painter {
         metrics
     }
 
-    fn pieces(&mut self, text: Text, bold: bool, italic: bool, window: &Window) -> Rc<[Piece]> {
+    /// How to draw a character. None: ask again in the next frame.
+    fn pieces(
+        &mut self,
+        text: Text,
+        bold: bool,
+        italic: bool,
+        window: &Window,
+    ) -> Option<Rc<[Piece]>> {
         let variant = usize::from(bold) + 2 * usize::from(italic);
         if let Text::Char(c) = text
             && c.is_ascii()
             && let Some(known) = &self.ascii[variant][c as usize]
         {
-            return known.clone();
+            return Some(known.clone());
         }
         if let Some(known) = self.known[variant].get(&text) {
-            return known.clone();
+            return Some(known.clone());
         }
+        if self.searched >= SEARCH_AT_MOST {
+            return None;
+        }
+        let begun = Instant::now();
         let string: SharedString = match &text {
             Text::Char(c) => c.to_string().into(),
             Text::Cluster(s) => s.to_string().into(),
@@ -161,6 +184,7 @@ impl Painter {
                 is_emoji: g.is_emoji,
             })
             .collect();
+        self.searched += begun.elapsed();
         match text {
             Text::Char(c) if c.is_ascii() => {
                 self.ascii[variant][c as usize] = Some(pieces.clone());
@@ -173,7 +197,7 @@ impl Painter {
                 self.known[variant].insert(text, pieces.clone());
             }
         }
-        pieces
+        Some(pieces)
     }
 
     /// Takes from the terminal what is seen in `bounds`.
@@ -188,6 +212,7 @@ impl Painter {
         let Metrics { cell, baseline, .. } = metrics;
         let grid = terminal.grid();
         let mut frame = Frame::default();
+        self.searched = Duration::ZERO;
         let first = view.top.floor();
         // the part of the first line that is above the window, in whole pixels
         let hidden = f32::from(cell.height) * (view.top - first) as f32;
@@ -227,7 +252,11 @@ impl Painter {
                 let mut ink = look.ink;
                 let mut paper = look.paper;
                 if selected.is_some_and(|(from, to)| (from..to).contains(&x)) {
-                    paper = Some(hsla(blend(terminal.colors().foreground, look.paper_rgb, 0.3)));
+                    paper = Some(hsla(blend(
+                        terminal.colors().foreground,
+                        look.paper_rgb,
+                        0.3,
+                    )));
                 }
                 let left = cell.width * x as f32 + bounds.left();
                 let width = cell.width * f32::from(c.part.width());
@@ -275,7 +304,11 @@ impl Painter {
                 let Some(text) = text_of(c, terminal) else {
                     continue;
                 };
-                for piece in self.pieces(text, look.bold, look.italic, window).iter() {
+                let Some(pieces) = self.pieces(text, look.bold, look.italic, window) else {
+                    frame.unfinished = true;
+                    continue;
+                };
+                for piece in pieces.iter() {
                     let origin = point(left + piece.x, top + baseline);
                     frame.glyphs.push((origin, *piece, ink));
                 }
@@ -305,10 +338,12 @@ impl Painter {
         let mut left = cursor.left();
         let mut glyphs = vec![];
         for c in text.chars() {
-            let pieces = self.pieces(Text::Char(c), false, false, window);
             let origin = point(left, cursor.top() + metrics.baseline);
-            glyphs.extend(pieces.iter().map(|p| (origin, *p, ink)));
-            left += metrics.cell.width;
+            match self.pieces(Text::Char(c), false, false, window) {
+                Some(pieces) => glyphs.extend(pieces.iter().map(|p| (origin, *p, ink))),
+                None => frame.unfinished = true,
+            }
+            left += metrics.cell.width * c.width().unwrap_or(0) as f32;
         }
         let width = left - cursor.left();
         let covered = |at: &Point<Pixels>| {
@@ -343,7 +378,7 @@ impl Painter {
             Layer::Text,
             Layer::ImageOverText,
         ];
-        let mut failed = None;
+        let mut failed: Option<String> = None;
         for layer in layers {
             // GPUI draws one of its layers by kind of thing, not in order: so
             // each of ours is one of its own
@@ -364,7 +399,7 @@ impl Painter {
                         } else {
                             window.paint_glyph(*origin, font, glyph, self.font_size, *color)
                         };
-                        failed = failed.take().or(painted.err());
+                        keep(&mut failed, painted);
                     }
                     for line in &frame.lines {
                         paint_line(line, metrics, window);
@@ -378,13 +413,13 @@ impl Painter {
                     here.sort_by_key(|p| p.z);
                     for picture in here {
                         let painted = paint_picture(picture, metrics, bounds, window);
-                        failed = failed.take().or(painted.err());
+                        keep(&mut failed, painted);
                     }
                 }
             });
         }
         if let Some(e) = failed {
-            eprintln!("omni: something was not drawn: {e:#}");
+            eprintln!("omni: something was not drawn: {e}");
         }
     }
 }
@@ -521,12 +556,19 @@ fn paint_line(
     }
 }
 
+/// Remembers the first thing that went wrong.
+fn keep(failed: &mut Option<String>, done: gpui::Result<()>) {
+    if let Err(e) = done {
+        failed.get_or_insert_with(|| format!("{e:#}"));
+    }
+}
+
 fn paint_picture(
     picture: &Picture,
     metrics: Metrics,
     bounds: Bounds<Pixels>,
     window: &mut Window,
-) -> Result<(), impl std::fmt::Display + use<>> {
+) -> gpui::Result<()> {
     let Bounds { origin, size: area } = picture.place;
     let (width, height) = (metrics.cell.width, metrics.cell.height);
     let place = Bounds::new(

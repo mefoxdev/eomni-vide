@@ -141,11 +141,11 @@ fn a_wide_character_is_never_halved() {
 #[test]
 fn characters_of_several_code_points_take_one_place() {
     let cases = [
-        ("e\u{301}", 1),       // an accent
-        ("👩\u{200d}💻", 2),   // joined with ZWJ
-        ("🇩🇪", 2),            // a flag
-        ("👍🏽", 2),            // a skin tone
-        ("❤\u{fe0f}", 2),      // a picture by request
+        ("e\u{301}", 1),     // an accent
+        ("👩\u{200d}💻", 2), // joined with ZWJ
+        ("🇩🇪", 2),           // a flag
+        ("👍🏽", 2),           // a skin tone
+        ("❤\u{fe0f}", 2),    // a picture by request
         ("1\u{fe0f}\u{20e3}", 2),
     ];
     for (text, width) in cases {
@@ -213,12 +213,19 @@ fn a_wide_character_survives_new_widths() {
     for columns in [2, 3, 4, 5, 8] {
         t.resize(size(columns, 2));
     }
-    assert_eq!(t.text((t.grid().first_line(), 0), (100, 0)).trim_end(), "a漢字b");
+    assert_eq!(
+        t.text((t.grid().first_line(), 0), (100, 0)).trim_end(),
+        "a漢字b"
+    );
 }
 
 #[test]
 fn questions_are_answered_in_order() {
-    let mut t = fed(10, 5, "ab\x1b[?2026$p\x1b[?9999$p\x1b[6n\x1b]11;?\x07\x1b[16t\x1b[c");
+    let mut t = fed(
+        10,
+        5,
+        "ab\x1b[?2026$p\x1b[?9999$p\x1b[6n\x1b]11;?\x07\x1b[16t\x1b[c",
+    );
     let text = String::from_utf8(t.take_replies()).unwrap();
     assert_eq!(
         text,
@@ -238,7 +245,10 @@ fn nothing_a_program_wrote_comes_back() {
     let replies = String::from_utf8(t.take_replies()).unwrap();
     assert!(!replies.contains("evil"), "{replies:?}");
     let events = t.take_events();
-    assert_eq!(events, [Event::Title("evil".into()), Event::Copy("evil".into())]);
+    assert_eq!(
+        events,
+        [Event::Title("evil".into()), Event::Copy("evil".into())]
+    );
 }
 
 #[test]
@@ -276,9 +286,30 @@ fn styles_no_cell_uses_are_forgotten() {
 #[test]
 fn any_bytes_are_survived() {
     let pieces: [&[u8]; 24] = [
-        b"\x1b[", b"\x1b]", b"\x1bP", b"\x1b_", b"\x1b\\", b";", b":", b"?", b"9999", b"0", b"3",
-        b"H", b"r", b"L", b"M", b"@", b"P", b"X", b"h", b"1049", "漢".as_bytes(),
-        "👩\u{200d}💻".as_bytes(), b"\r\n", b"text",
+        b"\x1b[",
+        b"\x1b]",
+        b"\x1bP",
+        b"\x1b_",
+        b"\x1b\\",
+        b";",
+        b":",
+        b"?",
+        b"9999",
+        b"0",
+        b"3",
+        b"H",
+        b"r",
+        b"L",
+        b"M",
+        b"@",
+        b"P",
+        b"X",
+        b"h",
+        b"1049",
+        "漢".as_bytes(),
+        "👩\u{200d}💻".as_bytes(),
+        b"\r\n",
+        b"text",
     ];
     let mut seed = 1u64;
     let mut random = move |below: usize| {

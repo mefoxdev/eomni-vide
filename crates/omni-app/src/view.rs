@@ -1,0 +1,437 @@
+//! The view of one terminal: draws it, and turns keys and the mouse into bytes.
+
+use crate::frames::FrameLog;
+use crate::paint::{Frame, Metrics, Painter, Picture, View, hsla};
+use crate::session::Session;
+use gpui::{
+    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollDelta, ScrollEvent, UTF16Selection, Window, canvas, div, prelude::*,
+};
+use omni_term::input::{self, Key, Modifiers};
+use omni_term::terminal::{Event, Mouse, Size};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// A place in the text: a line of the grid and a column.
+type Place = (u64, usize);
+
+pub struct TerminalView {
+    session: Session,
+    focus: FocusHandle,
+    painter: Rc<RefCell<Painter>>,
+    /// The top line of the window, when it is not at the end.
+    top: Option<f64>,
+    selection: Option<(Place, Place)>,
+    marked: Option<String>,
+    metrics: Option<(Metrics, Bounds<Pixels>)>,
+    frame: Rc<Frame>,
+    /// Since when a program has been drawing in secret (mode 2026).
+    held: Option<Instant>,
+    pub pictures: Vec<Picture>,
+    pub frames: Option<FrameLog>,
+}
+
+/// A program that has died in the middle of a picture must not hold it.
+const HELD_AT_MOST: Duration = Duration::from_millis(150);
+/// Lines for one step of a wheel.
+const WHEEL: f64 = 3.;
+
+impl TerminalView {
+    pub fn new(session: Session, painter: Painter, cx: &mut Context<Self>) -> Self {
+        let (changed, events) = (session.changed.clone(), session.events.clone());
+        cx.spawn(async move |view, cx| {
+            while changed.recv().await.is_ok() {
+                let shown = view.update(cx, |_, cx| cx.notify());
+                if shown.is_err() {
+                    return;
+                }
+            }
+            // the program has left
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+        cx.spawn(async move |view, cx| {
+            while let Ok(event) = events.recv().await {
+                let done = view.update(cx, |view, cx| view.event(event, cx));
+                if done.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        TerminalView {
+            session,
+            focus: cx.focus_handle(),
+            painter: Rc::new(RefCell::new(painter)),
+            top: None,
+            selection: None,
+            marked: None,
+            metrics: None,
+            frame: Rc::default(),
+            held: None,
+            pictures: vec![],
+            frames: None,
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
+        self.focus.focus(window, cx);
+    }
+
+    fn event(&mut self, event: Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            // the title and the bell belong to the tab, and there are none yet
+            Event::Title(_) | Event::Bell => {}
+        }
+    }
+
+    /// Scrolls by so many lines, up when below zero. True: there was room.
+    pub fn scroll_by(&mut self, lines: f64) -> bool {
+        let terminal = self.session.terminal.lock();
+        let (first, end) = (
+            terminal.grid().first_line() as f64,
+            terminal.grid().screen_line() as f64,
+        );
+        let old = self.top.unwrap_or(end);
+        let new = (old + lines).clamp(first, end);
+        self.top = (new < end).then_some(new);
+        new != old
+    }
+
+    /// Fits the terminal to the window and takes what is to be drawn.
+    fn prepare(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut painter = self.painter.borrow_mut();
+        let metrics = painter.metrics(window);
+        self.metrics = Some((metrics, bounds));
+        let scale = window.scale_factor();
+        let pixels = |p: Pixels| (f32::from(p) * scale).round() as u32;
+        let size = Size {
+            columns: (bounds.size.width / metrics.cell.width) as usize,
+            rows: (bounds.size.height / metrics.cell.height) as usize,
+            cell_width: pixels(metrics.cell.width),
+            cell_height: pixels(metrics.cell.height),
+        };
+        let now = self.session.terminal.lock().size();
+        // the core has a least size of its own
+        if size.columns >= 2 && size.rows >= 1 && size != now {
+            self.session.resize(size);
+            // lines have new numbers
+            (self.selection, self.top) = (None, None);
+        }
+
+        let terminal = self.session.terminal.lock();
+        if terminal.modes().synchronized {
+            let since = *self.held.get_or_insert_with(Instant::now);
+            if since.elapsed() < HELD_AT_MOST {
+                return again(window, cx);
+            }
+        } else {
+            self.held = None;
+        }
+        let grid = terminal.grid();
+        let (first, screen) = (grid.first_line() as f64, grid.screen_line() as f64);
+        let view = View {
+            // what was at the top may have left the history
+            top: self.top.map_or(screen, |top| top.max(first)),
+            selection: self.selection.map(in_order),
+            marked: self.marked.as_deref(),
+            focused: self.focus.is_focused(window) && window.is_window_active(),
+        };
+        self.frame = Rc::new(painter.frame(&terminal, &view, bounds, window));
+        if self.frame.unfinished {
+            again(window, cx);
+        }
+    }
+
+    // ---- keys ----
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let pressed = &event.keystroke;
+        let held = pressed.modifiers;
+        if held.platform || held.function {
+            return;
+        }
+        if held.control && held.shift {
+            match pressed.key.as_str() {
+                "c" => return self.copy(cx),
+                "v" => return self.paste_from(cx.read_from_clipboard(), cx),
+                _ => {}
+            }
+        }
+        if held.shift && pressed.key == "insert" {
+            return self.paste_from(cx.read_from_primary(), cx);
+        }
+        let Some((key, modifiers)) = key_of(pressed) else {
+            return;
+        };
+        let modes = self.session.terminal.lock().modes();
+        // what is plain text comes back through the input method
+        if let Some(bytes) = input::key(key, modifiers, modes) {
+            self.type_in(bytes, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Typing goes back to the end of the text.
+    fn type_in(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        self.session.write(bytes);
+        (self.top, self.selection) = (None, None);
+        cx.notify();
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.selected() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        cx.stop_propagation();
+    }
+
+    fn paste_from(&mut self, item: Option<ClipboardItem>, cx: &mut Context<Self>) {
+        if let Some(text) = item.and_then(|i| i.text()) {
+            let modes = self.session.terminal.lock().modes();
+            self.type_in(input::paste(&text, modes), cx);
+        }
+        cx.stop_propagation();
+    }
+
+    // ---- the mouse ----
+
+    fn selected(&self) -> Option<String> {
+        let (from, to) = in_order(self.selection?);
+        Some(self.session.terminal.lock().text(from, to))
+    }
+
+    fn place(&self, at: Point<Pixels>) -> Option<Place> {
+        let (metrics, bounds) = self.metrics?;
+        let terminal = self.session.terminal.lock();
+        let screen = terminal.grid().screen_line() as f64;
+        let y = f64::from((at.y - bounds.top()).max(Pixels::ZERO) / metrics.cell.height);
+        let x = (at.x - bounds.left()).max(Pixels::ZERO) / metrics.cell.width;
+        let line = (self.top.unwrap_or(screen) + y) as u64;
+        let last = terminal.size().columns - 1;
+        Some((line, (x as usize).min(last)))
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.selection = self.place(event.position).map(|p| (p, p));
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button == Some(MouseButton::Left)
+            && let (Some((from, _)), Some(to)) = (self.selection, self.place(event.position))
+        {
+            self.selection = Some((from, to));
+            cx.notify();
+        }
+    }
+
+    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match self.selection {
+            // a click selects nothing
+            Some((from, to)) if from == to => self.selection = None,
+            _ => {
+                if let Some(text) = self.selected() {
+                    cx.write_to_primary(ClipboardItem::new_string(text));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((metrics, _)) = self.metrics else {
+            return;
+        };
+        let lines = match event.delta {
+            ScrollDelta::Lines(delta) => -f64::from(delta.y) * WHEEL,
+            ScrollDelta::Pixels(delta) => -f64::from(delta.y / metrics.cell.height),
+        };
+        let (modes, alternate) = {
+            let terminal = self.session.terminal.lock();
+            (terminal.modes(), terminal.is_alternate())
+        };
+        if alternate {
+            // a full screen program has no history: it gets the arrows
+            if modes.alternate_scroll && modes.mouse == Mouse::Off {
+                let key = if lines < 0. { Key::Up } else { Key::Down };
+                let arrow = input::key(key, Modifiers::default(), modes).unwrap_or_default();
+                let count = lines.abs().ceil().min(50.) as usize;
+                self.session.write(arrow.repeat(count));
+            }
+        } else if self.scroll_by(lines) {
+            cx.notify();
+        }
+    }
+}
+
+/// Draws once more with the next frame.
+fn again(window: &Window, cx: &Context<TerminalView>) {
+    let view = cx.entity_id();
+    window.on_next_frame(move |_, cx| cx.notify(view));
+}
+
+fn in_order((a, b): (Place, Place)) -> (Place, Place) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn key_of(pressed: &Keystroke) -> Option<(Key, Modifiers)> {
+    let key = match pressed.key.as_str() {
+        "enter" => Key::Enter,
+        "tab" => Key::Tab,
+        "backspace" => Key::Backspace,
+        "escape" => Key::Escape,
+        "insert" => Key::Insert,
+        "delete" => Key::Delete,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "space" => Key::Char(' '),
+        name => {
+            let mut chars = name.chars();
+            match (chars.next()?, chars.as_str()) {
+                (c, "") => Key::Char(c),
+                ('f', number) => Key::F(number.parse().ok()?),
+                _ => return None,
+            }
+        }
+    };
+    let held = pressed.modifiers;
+    let modifiers = Modifiers {
+        shift: held.shift,
+        alt: held.alt,
+        control: held.control,
+    };
+    Some((key, modifiers))
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let background = self.session.terminal.lock().colors().background;
+        let (measured, drawn) = (cx.entity(), cx.entity());
+        let started = Instant::now();
+        div()
+            .size_full()
+            .bg(hsla(background))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_scroll(cx.listener(Self::wheel))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|view, _: &MouseDownEvent, _, cx| {
+                    view.paste_from(cx.read_from_primary(), cx);
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        measured.update(cx, |view, cx| view.prepare(bounds, window, cx));
+                    },
+                    move |bounds, (), window, cx| {
+                        let view = drawn.read(cx);
+                        let (focus, frame) = (view.focus.clone(), view.frame.clone());
+                        let (painter, pictures) = (view.painter.clone(), view.pictures.clone());
+                        let handler = ElementInputHandler::new(bounds, drawn.clone());
+                        window.handle_input(&focus, handler, cx);
+                        painter.borrow().paint(&frame, &pictures, bounds, window);
+                        drawn.update(cx, |view, _| {
+                            if let Some(frames) = &mut view.frames {
+                                frames.add(started);
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+    }
+}
+
+/// The input method sees a line of its own that is always empty: the terminal
+/// has no text it could change.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let marked = self.marked.as_ref()?;
+        Some(0..marked.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        self.type_in(text.as_bytes().to_vec(), cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = (!text.is_empty()).then(|| text.to_owned());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        self.frame.cursor
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}

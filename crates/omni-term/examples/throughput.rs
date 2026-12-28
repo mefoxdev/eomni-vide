@@ -36,12 +36,17 @@ fn samples() -> Vec<(&'static str, String)> {
         ("short lines", "y\r\n".into()),
         ("16 colours", colored + "\r\n"),
         ("24-bit colour per cell", unique + "\r\n"),
-        ("cyrillic", "Служба остановлена, перезапуск через пять секунд\r\n".into()),
+        (
+            "cyrillic",
+            "Служба остановлена, перезапуск через пять секунд\r\n".into(),
+        ),
         ("cjk", "服务已停止,五秒后重新启动。服务已停止。\r\n".into()),
         ("emoji", "👩\u{200d}💻 🇩🇪 👍🏽 ok ❤\u{fe0f}\r\n".into()),
         (
             "full screen redraw",
-            (1..=50).map(|y| format!("\x1b[{y};1H\x1b[K{y} {}", "=".repeat(150))).collect(),
+            (1..=50)
+                .map(|y| format!("\x1b[{y};1H\x1b[K{y} {}", "=".repeat(150)))
+                .collect(),
         ),
     ]
 }

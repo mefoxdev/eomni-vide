@@ -40,7 +40,10 @@ pub enum Reply<'a> {
     /// To `CSI 5 n`: all is well.
     Status,
     /// To `CSI 6 n`, counted from 1.
-    CursorPosition { row: usize, column: usize },
+    CursorPosition {
+        row: usize,
+        column: usize,
+    },
     /// To `CSI ? mode $ p`, or without the question mark.
     Mode {
         private: bool,
@@ -49,16 +52,28 @@ pub enum Reply<'a> {
     },
     /// To `CSI 14 t`, 16 and 18: the text in pixels, a cell in pixels, the
     /// text in cells.
-    Size { kind: u16, height: u32, width: u32 },
+    Size {
+        kind: u16,
+        height: u32,
+        width: u32,
+    },
     /// To `OSC 10 ; ?`, 11 and 12.
-    Color { code: u16, color: Rgb },
+    Color {
+        code: u16,
+        color: Rgb,
+    },
     /// To `OSC 4 ; index ; ?`.
-    PaletteColor { index: u8, color: Rgb },
+    PaletteColor {
+        index: u8,
+        color: Rgb,
+    },
     /// To XTGETTCAP and DECRQSS: nothing is known of that.
     UnknownCapability,
     UnknownSetting,
     /// A desktop notification (OSC 99) was clicked.
-    NotificationActivated { id: EchoedId<'a> },
+    NotificationActivated {
+        id: EchoedId<'a>,
+    },
 }
 
 impl Reply<'_> {

@@ -12,12 +12,23 @@ pub const VERSION: u32 = 1;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
     /// The first message of each side.
-    Hello { version: u32 },
+    Hello {
+        version: u32,
+    },
     /// The action stays raw: an unknown one gets an error, and the connection
     /// lives on.
-    Request { id: u64, action: Value },
-    Done { id: u64, result: Value },
-    Failed { id: u64, error: String },
+    Request {
+        id: u64,
+        action: Value,
+    },
+    Done {
+        id: u64,
+        result: Value,
+    },
+    Failed {
+        id: u64,
+        error: String,
+    },
 }
 
 impl Message {

@@ -3378,8 +3378,14 @@ dependencies = [
 name = "omni-app"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "gpui",
  "gpui_platform",
+ "image",
+ "omni-daemon",
+ "omni-term",
+ "parking_lot",
+ "unicode-width",
 ]
 
 [[package]]

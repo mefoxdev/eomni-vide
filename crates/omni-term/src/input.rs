@@ -154,10 +154,14 @@ mod tests {
         assert_eq!(sent(Key::Left, CONTROL), "\x1b[1;5D");
         assert_eq!(sent(Key::Delete, NONE), "\x1b[3~");
         assert_eq!(sent(Key::PageUp, CONTROL), "\x1b[5;5~");
-        let f: Vec<_> = [1, 4, 5, 6, 10, 11, 12].map(|n| sent(Key::F(n), NONE)).into();
+        let f: Vec<_> = [1, 4, 5, 6, 10, 11, 12]
+            .map(|n| sent(Key::F(n), NONE))
+            .into();
         assert_eq!(
             f,
-            ["\x1bOP", "\x1bOS", "\x1b[15~", "\x1b[17~", "\x1b[21~", "\x1b[23~", "\x1b[24~"]
+            [
+                "\x1bOP", "\x1bOS", "\x1b[15~", "\x1b[17~", "\x1b[21~", "\x1b[23~", "\x1b[24~"
+            ]
         );
         modes.cursor_keys = true;
         assert_eq!(key(Key::Up, NONE, modes).unwrap(), b"\x1bOA");
