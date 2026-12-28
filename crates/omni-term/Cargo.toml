@@ -1,0 +1,10 @@
+[package]
+name = "omni-term"
+description = "Terminal core of Omni: parser, grid and history, with no idea of a window or a PTY"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

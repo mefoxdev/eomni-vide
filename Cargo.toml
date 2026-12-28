@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/omni-term",
+    "crates/omni-proto",
+    "crates/omni-daemon",
+    "crates/omni-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+omni-proto = { path = "crates/omni-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# GPUI is pre-1.0 and breaks between releases: both crates move together, by hand.
+gpui = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
