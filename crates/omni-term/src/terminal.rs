@@ -201,6 +201,7 @@ struct State {
     colors: Colors,
     theme: Colors,
     last_char: Option<char>,
+    reversals: u64,
     replies: Vec<u8>,
     events: Vec<Event>,
 }
@@ -226,6 +227,7 @@ impl Terminal {
             theme: colors.clone(),
             colors,
             last_char: None,
+            reversals: 0,
             replies: vec![],
             events: vec![],
         };
@@ -265,6 +267,12 @@ impl Terminal {
             keyboard: self.state.keyboards[usize::from(self.is_alternate())].flags,
             ..self.state.modes
         }
+    }
+
+    /// How many times the screen has been reversed (mode 5). A new number is a
+    /// new reversal, even when nobody has looked in between.
+    pub fn reversals(&self) -> u64 {
+        self.state.reversals
     }
 
     pub fn is_alternate(&self) -> bool {
@@ -750,8 +758,10 @@ impl State {
     fn set_mode(&mut self, private: bool, mode: u16, on: bool) {
         if let Some(flag) = self.flag(private, mode) {
             *flag = on;
-            if private && mode == 6 {
-                self.go_to(0, 0);
+            match mode {
+                5 if private && on => self.reversals += 1,
+                6 if private => self.go_to(0, 0),
+                _ => {}
             }
             return;
         }

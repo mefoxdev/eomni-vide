@@ -2,7 +2,7 @@
 
 use crate::frames::FrameLog;
 use crate::keyboard::{Heard, Keyboard};
-use crate::paint::{Frame, Metrics, Painter, Picture, View, hsla};
+use crate::paint::{Frame, Metrics, Painter, Picture, View, grounds, hsla};
 use crate::session::Session;
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
@@ -12,6 +12,7 @@ use gpui::{
 };
 use omni_term::input;
 use omni_term::keys::{self, Key, KeyEvent, Kind, Modifiers};
+use omni_term::style::Rgb;
 use omni_term::terminal::{Event, Mouse, Size};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -35,14 +36,21 @@ pub struct TerminalView {
     frame: Rc<Frame>,
     /// Since when a program has been drawing in secret (mode 2026).
     held: Option<Instant>,
+    /// Which reversal of the screen it is and since when, and if it is shown.
+    reversal: Option<(u64, Instant)>,
+    reversed: bool,
+    /// The part of a line the wheel has moved and no arrow was sent for.
+    unsent: f64,
     pub pictures: Vec<Picture>,
     pub frames: Option<FrameLog>,
 }
 
 /// A program that has died in the middle of a picture must not hold it.
 const HELD_AT_MOST: Duration = Duration::from_millis(150);
-/// Lines for one step of a wheel.
-const WHEEL: f64 = 3.;
+/// A program that reverses the screen for less than this means a bell: vi does
+/// so at every mistake. A window that flashes hurts the eyes, and a held key
+/// would make it a strobe light.
+const FLASH: Duration = Duration::from_millis(250);
 
 impl TerminalView {
     pub fn new(
@@ -89,6 +97,9 @@ impl TerminalView {
             metrics: None,
             frame: Rc::default(),
             held: None,
+            reversal: None,
+            reversed: false,
+            unsent: 0.,
             pictures: vec![],
             frames: None,
         }
@@ -117,6 +128,24 @@ impl TerminalView {
         let new = (old + lines).clamp(first, end);
         self.top = (new < end).then_some(new);
         new != old
+    }
+
+    /// The colour behind the text. Decides if the screen is shown reversed.
+    fn background(&mut self, window: &Window, cx: &Context<Self>) -> Rgb {
+        let terminal = self.session.terminal.lock();
+        let times = terminal.reversals();
+        self.reversal = match self.reversal {
+            _ if !terminal.modes().reverse_screen => None,
+            Some((known, since)) if known == times => Some((known, since)),
+            _ => Some((times, Instant::now())),
+        };
+        self.reversed = self
+            .reversal
+            .is_some_and(|(_, since)| since.elapsed() >= FLASH);
+        if self.reversal.is_some() && !self.reversed {
+            again(window, cx);
+        }
+        grounds(&terminal, self.reversed).1
     }
 
     /// Fits the terminal to the window and takes what is to be drawn.
@@ -157,6 +186,7 @@ impl TerminalView {
             selection: self.selection.map(in_order),
             marked: self.marked.as_deref(),
             focused: self.focus.is_focused(window) && window.is_window_active(),
+            reversed: self.reversed,
         };
         self.frame = Rc::new(painter.frame(&terminal, &view, bounds, window));
         if self.frame.unfinished {
@@ -303,8 +333,9 @@ impl TerminalView {
         let Some((metrics, _)) = self.metrics else {
             return;
         };
+        // GPUI has already made three lines of one step of a wheel
         let lines = match event.delta {
-            ScrollDelta::Lines(delta) => -f64::from(delta.y) * WHEEL,
+            ScrollDelta::Lines(delta) => -f64::from(delta.y),
             ScrollDelta::Pixels(delta) => -f64::from(delta.y / metrics.cell.height),
         };
         let (modes, alternate) = {
@@ -314,15 +345,26 @@ impl TerminalView {
         if alternate {
             // a full screen program has no history: it gets the arrows
             if modes.alternate_scroll && modes.mouse == Mouse::Off {
-                let key = if lines < 0. { Key::Up } else { Key::Down };
+                let count = whole_lines(&mut self.unsent, lines);
+                let key = if count < 0 { Key::Up } else { Key::Down };
                 let arrow = keys::encode(&KeyEvent::new(key, Modifiers::NONE), modes);
-                let count = lines.abs().ceil().min(50.) as usize;
-                self.session.write(arrow.repeat(count));
+                self.session.write(arrow.repeat(count.unsigned_abs()));
             }
         } else if self.scroll_by(lines) {
             cx.notify();
         }
     }
+}
+
+/// How many whole lines to go. A touchpad moves by a pixel or two at a time:
+/// what is less than a line waits in `rest` for more, unless it turns back.
+fn whole_lines(rest: &mut f64, moved: f64) -> isize {
+    if *rest * moved < 0. {
+        *rest = 0.;
+    }
+    let all = (*rest + moved).clamp(-50., 50.);
+    *rest = all.fract();
+    all.trunc() as isize
 }
 
 /// Draws once more with the next frame.
@@ -336,8 +378,8 @@ fn in_order((a, b): (Place, Place)) -> (Place, Place) {
 }
 
 impl Render for TerminalView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let background = self.session.terminal.lock().colors().background;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let background = self.background(window, cx);
         let (measured, drawn) = (cx.entity(), cx.entity());
         let started = Instant::now();
         div()
@@ -457,5 +499,23 @@ impl EntityInputHandler for TerminalView {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::whole_lines;
+
+    #[test]
+    fn a_slow_finger_moves_as_far_as_a_quick_one() {
+        let mut rest = 0.;
+        let sent: isize = (0..190).map(|_| whole_lines(&mut rest, 2. / 19.)).sum();
+        assert!((19..=20).contains(&sent), "{sent}");
+        assert_eq!(whole_lines(&mut 0., 3.), 3);
+
+        // it turns back at once, and not first through what was left
+        let mut rest = 0.9;
+        assert_eq!(whole_lines(&mut rest, -1.), -1);
+        assert_eq!(whole_lines(&mut 0., -1e9), -50);
     }
 }

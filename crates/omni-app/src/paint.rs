@@ -86,6 +86,18 @@ pub struct View<'a> {
     /// Text of the input method that is not entered yet.
     pub marked: Option<&'a str>,
     pub focused: bool,
+    /// The text has the colour of the window and the window that of the text.
+    pub reversed: bool,
+}
+
+/// The colours of plain text and of the window behind it.
+pub fn grounds(terminal: &Terminal, reversed: bool) -> (Rgb, Rgb) {
+    let colors = terminal.colors();
+    if reversed {
+        (colors.background, colors.foreground)
+    } else {
+        (colors.foreground, colors.background)
+    }
 }
 
 impl Painter {
@@ -222,6 +234,7 @@ impl Painter {
         let cursor = terminal.cursor();
         let cursor_line = screen + cursor.y as u64;
         let shows_cursor = terminal.modes().show_cursor;
+        let grounds = grounds(terminal, view.reversed);
         let (shape, _) = terminal.cursor_shape();
 
         for y in 0..rows {
@@ -246,17 +259,13 @@ impl Painter {
             for x in 0..end.into_iter().max().unwrap_or(0) {
                 let c = row.get(x);
                 if look_of != Some(c.style) {
-                    look = Look::new(terminal.style(c.style), terminal);
+                    look = Look::new(terminal.style(c.style), terminal, grounds);
                     look_of = Some(c.style);
                 }
                 let mut ink = look.ink;
                 let mut paper = look.paper;
                 if selected.is_some_and(|(from, to)| (from..to).contains(&x)) {
-                    paper = Some(hsla(blend(
-                        terminal.colors().foreground,
-                        look.paper_rgb,
-                        0.3,
-                    )));
+                    paper = Some(hsla(blend(grounds.0, look.paper_rgb, 0.3)));
                 }
                 let left = cell.width * x as f32 + bounds.left();
                 let width = cell.width * f32::from(c.part.width());
@@ -267,7 +276,7 @@ impl Painter {
                     match shape {
                         _ if !view.focused => frame.outline = Some((place, color)),
                         CursorShape::Block => {
-                            ink = hsla(terminal.colors().background);
+                            ink = hsla(grounds.1);
                             paper = Some(color);
                         }
                         CursorShape::Beam => {
@@ -318,7 +327,7 @@ impl Painter {
         if let Some(marked) = view.marked
             && let Some(cursor) = frame.cursor
         {
-            self.marked(marked, cursor, metrics, terminal, &mut frame, window);
+            self.marked(marked, cursor, metrics, grounds, &mut frame, window);
         }
         frame
     }
@@ -329,12 +338,11 @@ impl Painter {
         text: &str,
         cursor: Bounds<Pixels>,
         metrics: Metrics,
-        terminal: &Terminal,
+        (ink, paper): (Rgb, Rgb),
         frame: &mut Frame,
         window: &Window,
     ) {
-        let colors = terminal.colors();
-        let ink = hsla(colors.foreground);
+        let ink = hsla(ink);
         let mut left = cursor.left();
         let mut glyphs = vec![];
         for c in text.chars() {
@@ -352,7 +360,7 @@ impl Painter {
         frame.glyphs.retain(|(at, ..)| !covered(at));
         frame.glyphs.append(&mut glyphs);
         let place = Bounds::new(cursor.origin, size(width, cursor.size.height));
-        frame.fills.push((place, hsla(colors.background)));
+        frame.fills.push((place, hsla(paper)));
         let origin = point(
             cursor.left(),
             cursor.top() + metrics.baseline + metrics.dot * 2.,
@@ -456,23 +464,22 @@ struct Look {
 }
 
 impl Look {
-    fn new(style: &Style, terminal: &Terminal) -> Look {
+    fn new(style: &Style, terminal: &Terminal, grounds: (Rgb, Rgb)) -> Look {
         let colors = terminal.colors();
         let pick = |color, default| match color {
             Color::Default => default,
             Color::Indexed(n) => colors.palette[usize::from(n)],
             Color::Rgb(rgb) => rgb,
         };
-        let mut ink = pick(style.foreground, colors.foreground);
-        let mut paper = pick(style.background, colors.background);
-        let inverse = style.inverse != terminal.modes().reverse_screen;
-        if inverse {
+        let mut ink = pick(style.foreground, grounds.0);
+        let mut paper = pick(style.background, grounds.1);
+        if style.inverse {
             std::mem::swap(&mut ink, &mut paper);
         }
         if style.faint {
             ink = blend(ink, paper, 0.6);
         }
-        let has_paper = inverse || style.background != Color::Default;
+        let has_paper = style.inverse || style.background != Color::Default;
         Look {
             ink: hsla(ink),
             paper: has_paper.then(|| hsla(paper)),

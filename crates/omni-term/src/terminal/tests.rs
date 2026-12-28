@@ -363,3 +363,14 @@ fn each_screen_has_a_keyboard_of_its_own() {
     t.feed(b"\x1b[>3u\x1bc");
     assert_eq!(flags(&t), 0, "a reset resets it too");
 }
+
+#[test]
+fn every_reversal_of_the_screen_is_a_new_one() {
+    let mut t = fed(5, 2, "\x1b[?5h");
+    assert_eq!((t.modes().reverse_screen, t.reversals()), (true, 1));
+    // what vi sends for two mistakes in a row
+    t.feed(b"\x1b[?5l\x1b[?5h");
+    assert_eq!((t.modes().reverse_screen, t.reversals()), (true, 2));
+    t.feed(b"\x1b[?5l");
+    assert!(!t.modes().reverse_screen);
+}
