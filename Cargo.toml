@@ -21,10 +21,14 @@ async-channel = "2"
 image = { version = "0.25", default-features = false }
 parking_lot = "0.12"
 rustix = { version = "1", features = ["process", "pty", "stdio", "termios"] }
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+# These two are the ones GPUI itself uses.
+wayland-client = { version = "0.31", features = ["system"] }
+xkbcommon = "0.8"
 # GPUI is pre-1.0 and breaks between releases: both crates move together, by hand.
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }

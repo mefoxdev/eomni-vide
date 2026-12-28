@@ -8,6 +8,7 @@
 pub mod cell;
 pub mod grid;
 pub mod input;
+pub mod keys;
 pub mod layer;
 pub mod parser;
 pub mod reply;

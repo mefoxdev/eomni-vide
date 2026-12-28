@@ -4,6 +4,7 @@
 //! it can become a command. So replies are made only here, out of numbers and
 //! of text that has passed a check, and there is no way to send raw bytes.
 
+use crate::keys::Flags;
 use crate::style::Rgb;
 
 /// An identifier a program gave and wants back.
@@ -50,6 +51,8 @@ pub enum Reply<'a> {
         mode: u16,
         state: ModeState,
     },
+    /// To `CSI ? u`.
+    KeyboardFlags(Flags),
     /// To `CSI 14 t`, 16 and 18: the text in pixels, a cell in pixels, the
     /// text in cells.
     Size {
@@ -93,6 +96,7 @@ impl Reply<'_> {
                 let prefix = if private { "?" } else { "" };
                 format!("\x1b[{prefix}{mode};{}$y", state as u8)
             }
+            Reply::KeyboardFlags(flags) => format!("\x1b[?{}u", flags.bits()),
             Reply::Size {
                 kind,
                 height,

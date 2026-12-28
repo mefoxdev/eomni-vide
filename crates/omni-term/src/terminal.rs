@@ -2,6 +2,7 @@
 
 use crate::cell::{Cell, Glyph, StyleId};
 use crate::grid::{Grid, Position, Row};
+use crate::keys::Flags;
 use crate::parser::{Csi, Handler, Parser, StringKind};
 use crate::reply::{ModeState, Reply};
 use crate::style::{Color, Rgb, Style, Table};
@@ -97,6 +98,8 @@ pub struct Modes {
     pub reverse_screen: bool,
     /// The program is in the middle of a picture: show the last whole one.
     pub synchronized: bool,
+    /// How the program wants its keys, on the screen in use.
+    pub keyboard: Flags,
     wrap: bool,
     insert: bool,
     newline: bool,
@@ -115,11 +118,47 @@ impl Default for Modes {
             alternate_scroll: true,
             reverse_screen: false,
             synchronized: false,
+            keyboard: Flags::default(),
             wrap: true,
             insert: false,
             newline: false,
             origin: false,
         }
+    }
+}
+
+/// What a program has asked of the keyboard, and what to go back to.
+#[derive(Debug, Default)]
+struct Keyboard {
+    flags: Flags,
+    before: Vec<Flags>,
+}
+
+impl Keyboard {
+    /// A program can push for ever: the oldest go.
+    const MAX: usize = 32;
+
+    fn push(&mut self, flags: Flags) {
+        if self.before.len() == Self::MAX {
+            self.before.remove(0);
+        }
+        self.before.push(std::mem::replace(&mut self.flags, flags));
+    }
+
+    fn pop(&mut self, count: usize) {
+        for _ in 0..count.min(Self::MAX + 1) {
+            self.flags = self.before.pop().unwrap_or_default();
+        }
+    }
+
+    fn set(&mut self, flags: u16, how: u16) {
+        let old = u16::from(self.flags.bits());
+        self.flags = Flags::from_bits(match how {
+            1 => flags,
+            2 => old | flags,
+            3 => old & !flags,
+            _ => return,
+        });
     }
 }
 
@@ -153,6 +192,8 @@ struct State {
     margins: (usize, usize),
     tabs: Vec<bool>,
     modes: Modes,
+    /// For each screen, so that an editor cannot spoil the shell.
+    keyboards: [Keyboard; 2],
     cursor_shape: CursorShape,
     cursor_blinks: bool,
     styles: Table<Style>,
@@ -177,6 +218,7 @@ impl Terminal {
             margins: (0, size.rows - 1),
             tabs: tabs(size.columns),
             modes: Modes::default(),
+            keyboards: Default::default(),
             cursor_shape: CursorShape::default(),
             cursor_blinks: true,
             styles: Table::new(1 << 18),
@@ -219,7 +261,10 @@ impl Terminal {
     }
 
     pub fn modes(&self) -> Modes {
-        self.state.modes
+        Modes {
+            keyboard: self.state.keyboards[usize::from(self.is_alternate())].flags,
+            ..self.state.modes
+        }
     }
 
     pub fn is_alternate(&self) -> bool {
@@ -698,6 +743,10 @@ impl State {
         }
     }
 
+    fn keyboard(&mut self) -> &mut Keyboard {
+        &mut self.keyboards[usize::from(self.on_alternate)]
+    }
+
     fn set_mode(&mut self, private: bool, mode: u16, on: bool) {
         if let Some(flag) = self.flag(private, mode) {
             *flag = on;
@@ -790,6 +839,7 @@ impl State {
     fn reset(&mut self) {
         self.switch_screen(false);
         self.modes = Modes::default();
+        self.keyboards = Default::default();
         self.cursor = Cursor::default();
         self.saved = Default::default();
         self.margins = (0, self.size.rows - 1);
@@ -1072,6 +1122,16 @@ impl Handler for State {
             }
             (0, 0, b's') => self.save_cursor(),
             (0, 0, b'u') => self.restore_cursor(),
+            (b'?', 0, b'u') => {
+                let flags = self.keyboard().flags;
+                self.reply(Reply::KeyboardFlags(flags));
+            }
+            (b'>', 0, b'u') => self.keyboard().push(Flags::from_bits(csi.get(0, 0))),
+            (b'<', 0, b'u') => self.keyboard().pop(count),
+            (b'=', 0, b'u') => {
+                let (flags, how) = (csi.get(0, 0), csi.get(1, 1));
+                self.keyboard().set(flags, how);
+            }
             (0 | b'?', 0, b'h' | b'l') => {
                 for group in csi.groups() {
                     self.set_mode(csi.prefix != 0, group[0], csi.last == b'h');

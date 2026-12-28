@@ -332,3 +332,34 @@ fn any_bytes_are_survived() {
     }
     t.take_replies();
 }
+
+#[test]
+fn each_screen_has_a_keyboard_of_its_own() {
+    let mut t = terminal(10, 3);
+    let flags = |t: &Terminal| t.modes().keyboard.bits();
+    t.feed(b"\x1b[?u");
+    assert_eq!(t.take_replies(), b"\x1b[?0u");
+    t.feed(b"\x1b[=1u\x1b[>5u");
+    assert_eq!(flags(&t), 5);
+    t.feed(b"\x1b[?1049h");
+    assert_eq!(flags(&t), 0, "the shell's wishes are not the editor's");
+    t.feed(b"\x1b[>31u\x1b[=2;3u\x1b[?u");
+    assert_eq!(t.take_replies(), b"\x1b[?29u");
+    t.feed(b"\x1b[=2;2u");
+    assert_eq!(flags(&t), 31);
+    t.feed(b"\x1b[<u\x1b[?1049l");
+    assert_eq!(flags(&t), 5);
+    t.feed(b"\x1b[<u");
+    assert_eq!(flags(&t), 1);
+    // more than there are
+    t.feed(b"\x1b[<65535u");
+    assert_eq!(flags(&t), 0);
+    // and no end of them
+    t.feed("\x1b[>3u".repeat(100_000).as_bytes());
+    t.feed(b"\x1b[<32u");
+    assert_eq!(flags(&t), 3);
+    t.feed(b"\x1b[<u");
+    assert_eq!(flags(&t), 0);
+    t.feed(b"\x1b[>3u\x1bc");
+    assert_eq!(flags(&t), 0, "a reset resets it too");
+}

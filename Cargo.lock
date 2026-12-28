@@ -3385,7 +3385,10 @@ dependencies = [
  "omni-daemon",
  "omni-term",
  "parking_lot",
+ "raw-window-handle",
  "unicode-width",
+ "wayland-client",
+ "xkbcommon",
 ]
 
 [[package]]

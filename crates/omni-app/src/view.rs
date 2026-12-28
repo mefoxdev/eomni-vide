@@ -1,14 +1,17 @@
 //! The view of one terminal: draws it, and turns keys and the mouse into bytes.
 
 use crate::frames::FrameLog;
+use crate::keyboard::{Heard, Keyboard};
 use crate::paint::{Frame, Metrics, Painter, Picture, View, hsla};
 use crate::session::Session;
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollEvent, UTF16Selection, Window, canvas, div, prelude::*,
+    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, UTF16Selection, Window, canvas, div,
+    prelude::*,
 };
-use omni_term::input::{self, Key, Modifiers};
+use omni_term::input;
+use omni_term::keys::{self, Key, KeyEvent, Kind, Modifiers};
 use omni_term::terminal::{Event, Mouse, Size};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -26,6 +29,8 @@ pub struct TerminalView {
     top: Option<f64>,
     selection: Option<(Place, Place)>,
     marked: Option<String>,
+    /// Keys the program has been told of and that are still down.
+    pressed: Vec<u32>,
     metrics: Option<(Metrics, Bounds<Pixels>)>,
     frame: Rc<Frame>,
     /// Since when a program has been drawing in secret (mode 2026).
@@ -40,7 +45,18 @@ const HELD_AT_MOST: Duration = Duration::from_millis(150);
 const WHEEL: f64 = 3.;
 
 impl TerminalView {
-    pub fn new(session: Session, painter: Painter, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Session,
+        painter: Painter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        cx.on_focus(&focus, window, |view, _, cx| {
+            cx.global_mut::<Keyboard>().forget();
+            view.pressed.clear();
+        })
+        .detach();
         let (changed, events) = (session.changed.clone(), session.events.clone());
         cx.spawn(async move |view, cx| {
             while changed.recv().await.is_ok() {
@@ -64,11 +80,12 @@ impl TerminalView {
         .detach();
         TerminalView {
             session,
-            focus: cx.focus_handle(),
+            focus,
             painter: Rc::new(RefCell::new(painter)),
             top: None,
             selection: None,
             marked: None,
+            pressed: vec![],
             metrics: None,
             frame: Rc::default(),
             held: None,
@@ -150,29 +167,70 @@ impl TerminalView {
     // ---- keys ----
 
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let pressed = &event.keystroke;
-        let held = pressed.modifiers;
-        if held.platform || held.function {
-            return;
-        }
-        if held.control && held.shift {
-            match pressed.key.as_str() {
-                "c" => return self.copy(cx),
-                "v" => return self.paste_from(cx.read_from_clipboard(), cx),
-                _ => {}
+        for key in cx.global_mut::<Keyboard>().down(event) {
+            if !key.event.text.is_empty() {
+                // the character that was being put together is whole
+                self.marked = None;
+            }
+            if !self.shortcut(&key.event, cx) {
+                self.send(&key, cx);
             }
         }
-        if held.shift && pressed.key == "insert" {
-            return self.paste_from(cx.read_from_primary(), cx);
+        // else GPUI would type it once more
+        cx.stop_propagation();
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        for key in cx.global_mut::<Keyboard>().up(event) {
+            self.send(&key, cx);
         }
-        let Some((key, modifiers)) = key_of(pressed) else {
-            return;
-        };
+    }
+
+    fn modifiers_changed(
+        &mut self,
+        _: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for key in cx.global_mut::<Keyboard>().modifiers() {
+            self.send(&key, cx);
+        }
+    }
+
+    /// The shortcuts of Omni itself. True: it was one.
+    fn shortcut(&mut self, key: &KeyEvent, cx: &mut Context<Self>) -> bool {
+        if key.is(Modifiers::CONTROL_SHIFT, Key::Char('c')) {
+            self.copy(cx);
+        } else if key.is(Modifiers::CONTROL_SHIFT, Key::Char('v')) {
+            self.paste_from(cx.read_from_clipboard(), cx);
+        } else if key.is(Modifiers::SHIFT, Key::Insert) {
+            self.paste_from(cx.read_from_primary(), cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn send(&mut self, key: &Heard, cx: &mut Context<Self>) {
+        if key.event.kind == Kind::Release {
+            // the program must not hear the end of what it has not seen begin
+            let Some(at) = self.pressed.iter().position(|&code| code == key.code) else {
+                return;
+            };
+            self.pressed.swap_remove(at);
+        } else if !self.pressed.contains(&key.code) {
+            self.pressed.push(key.code);
+        }
         let modes = self.session.terminal.lock().modes();
-        // what is plain text comes back through the input method
-        if let Some(bytes) = input::key(key, modifiers, modes) {
+        let bytes = keys::encode(&key.event, modes);
+        if bytes.is_empty() {
+            return;
+        }
+        let is_modifier = matches!(key.event.key, Key::Other(key) if key.is_modifier());
+        if is_modifier || key.event.kind == Kind::Release {
+            self.session.write(bytes);
+        } else {
             self.type_in(bytes, cx);
-            cx.stop_propagation();
         }
     }
 
@@ -187,7 +245,6 @@ impl TerminalView {
         if let Some(text) = self.selected() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-        cx.stop_propagation();
     }
 
     fn paste_from(&mut self, item: Option<ClipboardItem>, cx: &mut Context<Self>) {
@@ -195,7 +252,6 @@ impl TerminalView {
             let modes = self.session.terminal.lock().modes();
             self.type_in(input::paste(&text, modes), cx);
         }
-        cx.stop_propagation();
     }
 
     // ---- the mouse ----
@@ -259,7 +315,7 @@ impl TerminalView {
             // a full screen program has no history: it gets the arrows
             if modes.alternate_scroll && modes.mouse == Mouse::Off {
                 let key = if lines < 0. { Key::Up } else { Key::Down };
-                let arrow = input::key(key, Modifiers::default(), modes).unwrap_or_default();
+                let arrow = keys::encode(&KeyEvent::new(key, Modifiers::NONE), modes);
                 let count = lines.abs().ceil().min(50.) as usize;
                 self.session.write(arrow.repeat(count));
             }
@@ -279,41 +335,6 @@ fn in_order((a, b): (Place, Place)) -> (Place, Place) {
     if a <= b { (a, b) } else { (b, a) }
 }
 
-fn key_of(pressed: &Keystroke) -> Option<(Key, Modifiers)> {
-    let key = match pressed.key.as_str() {
-        "enter" => Key::Enter,
-        "tab" => Key::Tab,
-        "backspace" => Key::Backspace,
-        "escape" => Key::Escape,
-        "insert" => Key::Insert,
-        "delete" => Key::Delete,
-        "home" => Key::Home,
-        "end" => Key::End,
-        "pageup" => Key::PageUp,
-        "pagedown" => Key::PageDown,
-        "up" => Key::Up,
-        "down" => Key::Down,
-        "left" => Key::Left,
-        "right" => Key::Right,
-        "space" => Key::Char(' '),
-        name => {
-            let mut chars = name.chars();
-            match (chars.next()?, chars.as_str()) {
-                (c, "") => Key::Char(c),
-                ('f', number) => Key::F(number.parse().ok()?),
-                _ => return None,
-            }
-        }
-    };
-    let held = pressed.modifiers;
-    let modifiers = Modifiers {
-        shift: held.shift,
-        alt: held.alt,
-        control: held.control,
-    };
-    Some((key, modifiers))
-}
-
 impl Render for TerminalView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = self.session.terminal.lock().colors().background;
@@ -324,6 +345,8 @@ impl Render for TerminalView {
             .bg(hsla(background))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(Self::key_up))
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_scroll(cx.listener(Self::wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -401,7 +424,8 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked = None;
-        self.type_in(text.as_bytes().to_vec(), cx);
+        let modes = self.session.terminal.lock().modes();
+        self.type_in(keys::text(text, modes), cx);
     }
 
     fn replace_and_mark_text_in_range(

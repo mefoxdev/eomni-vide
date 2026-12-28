@@ -3,12 +3,14 @@
 
 mod demo;
 mod frames;
+mod keyboard;
 mod paint;
 mod session;
 mod view;
 
 use frames::FrameLog;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use keyboard::Keyboard;
 use omni_term::style::Rgb;
 use omni_term::terminal::{Colors, Size, Terminal};
 use paint::Painter;
@@ -139,7 +141,8 @@ fn open(options: Options, cx: &mut App) {
     let painter = Painter::new(options.font.into(), px(options.font_size));
     let (demo, frames) = (options.demo, options.frames);
     let opened = cx.open_window(window, move |window, cx| {
-        let view = cx.new(|cx| TerminalView::new(session, painter, cx));
+        cx.set_global(Keyboard::new(window));
+        let view = cx.new(|cx| TerminalView::new(session, painter, window, cx));
         view.update(cx, |view, cx| {
             view.focus(window, cx);
             view.frames = frames.map(FrameLog::new);
