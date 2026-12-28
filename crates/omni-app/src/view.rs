@@ -5,7 +5,7 @@ use crate::keyboard::{Heard, Keyboard};
 use crate::paint::{Frame, Metrics, Painter, Picture, View, grounds, hsla};
 use crate::session::Session;
 use gpui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Hsla,
     KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, UTF16Selection, Window, canvas, div,
     prelude::*,
@@ -36,9 +36,11 @@ pub struct TerminalView {
     frame: Rc<Frame>,
     /// Since when a program has been drawing in secret (mode 2026).
     held: Option<Instant>,
-    /// Which reversal of the screen it is and since when, and if it is shown.
-    reversal: Option<(u64, Instant)>,
+    /// The last reversal of the screen: which one, and when it was seen.
+    reversal: (u64, Instant),
     reversed: bool,
+    /// When the program last called for attention.
+    rung: Option<Instant>,
     /// The part of a line the wheel has moved and no arrow was sent for.
     unsent: f64,
     pub pictures: Vec<Picture>,
@@ -51,6 +53,10 @@ const HELD_AT_MOST: Duration = Duration::from_millis(150);
 /// so at every mistake. A window that flashes hurts the eyes, and a held key
 /// would make it a strobe light.
 const FLASH: Duration = Duration::from_millis(250);
+/// The sign of the bell, a frame around the window, stays for this long and
+/// then fades. Many bells in a row make one steady sign.
+const SIGN_STAYS: Duration = Duration::from_millis(200);
+const SIGN_FADES: Duration = Duration::from_millis(250);
 
 impl TerminalView {
     pub fn new(
@@ -97,8 +103,9 @@ impl TerminalView {
             metrics: None,
             frame: Rc::default(),
             held: None,
-            reversal: None,
+            reversal: (0, Instant::now()),
             reversed: false,
+            rung: None,
             unsent: 0.,
             pictures: vec![],
             frames: None,
@@ -112,8 +119,12 @@ impl TerminalView {
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
-            // the title and the bell belong to the tab, and there are none yet
-            Event::Title(_) | Event::Bell => {}
+            Event::Bell => {
+                self.rung = Some(Instant::now());
+                cx.notify();
+            }
+            // the title belongs to the tab, and there are none yet
+            Event::Title(_) => {}
         }
     }
 
@@ -134,18 +145,28 @@ impl TerminalView {
     fn background(&mut self, window: &Window, cx: &Context<Self>) -> Rgb {
         let terminal = self.session.terminal.lock();
         let times = terminal.reversals();
-        self.reversal = match self.reversal {
-            _ if !terminal.modes().reverse_screen => None,
-            Some((known, since)) if known == times => Some((known, since)),
-            _ => Some((times, Instant::now())),
-        };
-        self.reversed = self
-            .reversal
-            .is_some_and(|(_, since)| since.elapsed() >= FLASH);
-        if self.reversal.is_some() && !self.reversed {
+        if times != self.reversal.0 {
+            self.reversal = (times, Instant::now());
+            self.rung = Some(Instant::now());
+        }
+        let is_on = terminal.modes().reverse_screen;
+        self.reversed = is_on && self.reversal.1.elapsed() >= FLASH;
+        if is_on && !self.reversed {
             again(window, cx);
         }
         grounds(&terminal, self.reversed).1
+    }
+
+    /// The colour of the sign of the bell, while there is one.
+    fn sign(&mut self, window: &Window, cx: &Context<Self>) -> Option<Hsla> {
+        let strength = strength(self.rung?.elapsed());
+        if strength <= 0. {
+            self.rung = None;
+            return None;
+        }
+        again(window, cx);
+        let yellow = self.session.terminal.lock().colors().palette[3];
+        Some(hsla(yellow).opacity(strength))
     }
 
     /// Fits the terminal to the window and takes what is to be drawn.
@@ -367,6 +388,12 @@ fn whole_lines(rest: &mut f64, moved: f64) -> isize {
     all.trunc() as isize
 }
 
+/// How well the sign of the bell is seen so long after the bell: from 1 to 0.
+fn strength(after: Duration) -> f32 {
+    let fading = after.saturating_sub(SIGN_STAYS);
+    1. - (fading.as_secs_f32() / SIGN_FADES.as_secs_f32()).min(1.)
+}
+
 /// Draws once more with the next frame.
 fn again(window: &Window, cx: &Context<TerminalView>) {
     let view = cx.entity_id();
@@ -380,9 +407,11 @@ fn in_order((a, b): (Place, Place)) -> (Place, Place) {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = self.background(window, cx);
+        let sign = self.sign(window, cx);
         let (measured, drawn) = (cx.entity(), cx.entity());
         let started = Instant::now();
         div()
+            .relative()
             .size_full()
             .bg(hsla(background))
             .track_focus(&self.focus)
@@ -420,6 +449,7 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .children(sign.map(|color| div().absolute().inset_0().border_2().border_color(color)))
     }
 }
 
@@ -504,7 +534,17 @@ impl EntityInputHandler for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::whole_lines;
+    use super::{strength, whole_lines};
+    use std::time::Duration;
+
+    #[test]
+    fn bells_in_a_row_make_one_steady_sign() {
+        let after = |ms| strength(Duration::from_millis(ms));
+        // vi rings every tenth of a second while a key is held
+        assert_eq!((after(0), after(110)), (1., 1.));
+        assert!((0.1..0.9).contains(&after(325)));
+        assert_eq!((after(450), after(100_000)), (0., 0.));
+    }
 
     #[test]
     fn a_slow_finger_moves_as_far_as_a_quick_one() {
