@@ -2,7 +2,7 @@
 
 use rustix::process::{Pid, Signal};
 use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
-use rustix::termios::{Winsize, tcsetwinsize};
+use rustix::termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::process::CommandExt;
@@ -31,6 +31,10 @@ impl Pty {
         unlockpt(&master)?;
         let slave = ioctl_tiocgptpeer(&master, flags)?;
         tcsetwinsize(&slave, winsize(size))?;
+        // else Backspace takes half of a letter that is not English
+        let mut modes = tcgetattr(&slave)?;
+        modes.input_modes |= InputModes::IUTF8;
+        tcsetattr(&slave, OptionalActions::Now, &modes)?;
         command
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
@@ -142,6 +146,16 @@ mod tests {
         assert!(out.starts_with("33 91\r\n/dev/pts/"), "{out:?}");
         assert!(out.ends_with("xterm-256color\r\n"), "{out:?}");
         assert_eq!(pty.wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    fn backspace_takes_a_whole_letter_of_any_language() {
+        let pty = shell("read line; echo \"[$line]\"");
+        pty.writer()
+            .unwrap()
+            .write_all("дa\u{7f}ё\u{7f}\n".as_bytes())
+            .unwrap();
+        assert!(all(&pty).ends_with("[д]\r\n"));
     }
 
     #[test]
