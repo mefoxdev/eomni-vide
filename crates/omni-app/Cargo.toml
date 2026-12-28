@@ -11,8 +11,13 @@ name = "omni"
 path = "src/main.rs"
 
 [dependencies]
+async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+image.workspace = true
+omni-daemon.workspace = true
+omni-term.workspace = true
+parking_lot.workspace = true
 
 [lints]
 workspace = true
