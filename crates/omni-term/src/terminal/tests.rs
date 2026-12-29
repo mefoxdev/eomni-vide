@@ -245,7 +245,16 @@ fn nothing_a_program_wrote_comes_back() {
     let replies = String::from_utf8(t.take_replies()).unwrap();
     assert!(!replies.contains("evil"), "{replies:?}");
     let events = t.take_events();
-    assert_eq!(events, [Event::Title, Event::Copy("evil".into())]);
+    assert_eq!(
+        events,
+        [
+            Event::Title,
+            Event::Copy {
+                text: "evil".into(),
+                primary: false
+            }
+        ]
+    );
 }
 
 #[test]
@@ -370,4 +379,17 @@ fn every_reversal_of_the_screen_is_a_new_one() {
     assert_eq!((t.modes().reverse_screen, t.reversals()), (true, 2));
     t.feed(b"\x1b[?5l");
     assert!(!t.modes().reverse_screen);
+}
+
+#[test]
+fn a_program_puts_the_title_aside_and_back() {
+    let mut t = fed(20, 5, "\x1b]2;shell\x07\x1b[22;2t\x1b]2;editor\x07");
+    assert_eq!(t.title(), "editor");
+    t.take_events();
+    t.feed(b"\x1b[23;2t");
+    assert_eq!(t.take_events(), [Event::Title]);
+    assert_eq!(t.title(), "shell");
+    // there is nothing more to come back to
+    t.feed(b"\x1b[23;2t");
+    assert_eq!(t.title(), "shell");
 }

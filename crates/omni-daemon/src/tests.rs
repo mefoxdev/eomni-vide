@@ -292,7 +292,7 @@ fn a_new_layout_of_the_snapshot_needs_a_new_version() {
     let sum = bytes
         .iter()
         .fold(0u32, |sum, &b| sum.wrapping_mul(31).wrapping_add(b.into()));
-    assert_eq!((VERSION, bytes.len(), sum), (3, 1871, 3484708173));
+    assert_eq!((VERSION, bytes.len(), sum), (4, 1872, 651770963));
 }
 
 #[test]

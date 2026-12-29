@@ -1,9 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/omni",
     "crates/omni-term",
     "crates/omni-proto",
     "crates/omni-daemon",
+    "crates/omni-tui",
     "crates/omniterm",
 ]
 
@@ -17,14 +19,17 @@ publish = false
 omni-daemon = { path = "crates/omni-daemon" }
 omni-proto = { path = "crates/omni-proto" }
 omni-term = { path = "crates/omni-term" }
+omni-tui = { path = "crates/omni-tui" }
 async-channel = "2"
 image = { version = "0.25", default-features = false }
 parking_lot = "0.12"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 rustix = { version = "1", features = ["event", "net", "process", "pty", "stdio", "termios"] }
 raw-window-handle = "0.6"
+ratatui-core = { version = "0.1.2", features = ["std", "underline-color"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+signal-hook = { version = "0.4", default-features = false }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # These two are the ones GPUI itself uses.

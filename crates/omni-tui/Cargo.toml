@@ -1,0 +1,17 @@
+[package]
+name = "omni-tui"
+description = "What omni draws with in a terminal: input, output and widgets on top of ratatui-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+omni-term.workspace = true
+ratatui-core.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+unicode-width.workspace = true
+
+[lints]
+workspace = true

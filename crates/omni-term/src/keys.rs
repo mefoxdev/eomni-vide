@@ -103,6 +103,76 @@ pub enum Other {
 }
 
 impl Other {
+    pub const ALL: [Other; 62] = [
+        Other::CapsLock,
+        Other::ScrollLock,
+        Other::NumLock,
+        Other::PrintScreen,
+        Other::Pause,
+        Other::Menu,
+        Other::Pad0,
+        Other::Pad1,
+        Other::Pad2,
+        Other::Pad3,
+        Other::Pad4,
+        Other::Pad5,
+        Other::Pad6,
+        Other::Pad7,
+        Other::Pad8,
+        Other::Pad9,
+        Other::PadDecimal,
+        Other::PadDivide,
+        Other::PadMultiply,
+        Other::PadSubtract,
+        Other::PadAdd,
+        Other::PadEnter,
+        Other::PadEqual,
+        Other::PadSeparator,
+        Other::PadLeft,
+        Other::PadRight,
+        Other::PadUp,
+        Other::PadDown,
+        Other::PadPageUp,
+        Other::PadPageDown,
+        Other::PadHome,
+        Other::PadEnd,
+        Other::PadInsert,
+        Other::PadDelete,
+        Other::PadBegin,
+        Other::MediaPlay,
+        Other::MediaPause,
+        Other::MediaPlayPause,
+        Other::MediaReverse,
+        Other::MediaStop,
+        Other::MediaFastForward,
+        Other::MediaRewind,
+        Other::MediaNext,
+        Other::MediaPrevious,
+        Other::MediaRecord,
+        Other::VolumeDown,
+        Other::VolumeUp,
+        Other::VolumeMute,
+        Other::LeftShift,
+        Other::LeftControl,
+        Other::LeftAlt,
+        Other::LeftSuper,
+        Other::LeftHyper,
+        Other::LeftMeta,
+        Other::RightShift,
+        Other::RightControl,
+        Other::RightAlt,
+        Other::RightSuper,
+        Other::RightHyper,
+        Other::RightMeta,
+        Other::Level3Shift,
+        Other::Level5Shift,
+    ];
+
+    /// The key with this code in the protocol of Kitty.
+    pub fn from_code(code: u16) -> Option<Other> {
+        Other::ALL.into_iter().find(|key| *key as u16 == code)
+    }
+
     /// Keys that only change what other keys do.
     pub fn is_modifier(self) -> bool {
         matches!(self, Other::CapsLock | Other::NumLock) || self as u16 >= Other::LeftShift as u16

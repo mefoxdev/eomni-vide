@@ -628,7 +628,9 @@ async fn begin(link: Arc<Link>, open: Option<Open>, own: bool) -> Result<Beginni
         let lonely = known.filter(|info| info.windows == 0 && info.app == APP);
         let sessions = in_order(lonely.collect(), &layouts);
         if !sessions.is_empty() {
-            let shown = layouts.last().and_then(|layout| layout.shown);
+            let is_here = |shown: &u64| sessions.iter().any(|info| info.session == *shown);
+            let shown = layouts.iter().rev().filter_map(|layout| layout.shown);
+            let shown = shown.into_iter().find(is_here);
             return Ok(Beginning {
                 link,
                 sessions,

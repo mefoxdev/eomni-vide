@@ -297,6 +297,7 @@ pub struct Session {
     pub events: async_channel::Receiver<Event>,
     /// None: there is no program, only a picture.
     remote: Option<Remote>,
+    refusal: Arc<Mutex<Option<String>>>,
 }
 
 struct Remote {
@@ -353,8 +354,14 @@ impl Session {
             nested,
         });
         let asked = Arc::downgrade(link);
+        let refusal = Arc::new(Mutex::new(None));
+        let why = refusal.clone();
         thread::spawn(move || {
-            if !matches!(answer.recv_blocking(), Ok(Ok(_)))
+            let answer = answer.recv_blocking();
+            if let Ok(Err(e)) = &answer {
+                *why.lock() = Some(e.clone());
+            }
+            if !matches!(answer, Ok(Ok(_)))
                 && let Some(link) = asked.upgrade()
             {
                 link.waiting.lock().streams.remove(&stream);
@@ -370,7 +377,13 @@ impl Session {
                 number,
                 stream,
             }),
+            refusal,
         }
+    }
+
+    /// Why the daemon did not give the session, once `changed` has closed.
+    pub fn refusal(&self) -> Option<String> {
+        self.refusal.lock().clone()
     }
 
     /// A terminal with nothing behind it, for a demonstration.
@@ -391,6 +404,7 @@ impl Session {
             changed,
             events,
             remote: None,
+            refusal: Arc::default(),
         }
     }
 

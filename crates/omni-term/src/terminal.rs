@@ -58,14 +58,20 @@ pub enum Event {
     Bell,
     /// There is a new `Terminal::title`.
     Title,
-    /// The program puts text on the clipboard (OSC 52). Reading it is never
-    /// answered here: that needs a person's yes.
-    Copy(String),
+    /// The program puts text on the clipboard, or where a selection goes by
+    /// itself (OSC 52). Reading is never answered here: that needs a person's
+    /// yes.
+    Copy {
+        text: String,
+        primary: bool,
+    },
 }
 
 /// A program can ring faster than anyone listens.
 const MAX_EVENTS: usize = 64;
 const MAX_TITLE: usize = 1024;
+/// Titles a program can put aside.
+const MAX_TITLES: usize = 16;
 /// Code points in one character.
 const MAX_CLUSTER: usize = 32;
 pub(crate) const MAX_STYLES: usize = 1 << 18;
@@ -212,6 +218,8 @@ struct State {
     last_char: Option<char>,
     reversals: u64,
     title: String,
+    /// Titles to come back to, the last one at the end.
+    titles: Vec<String>,
     // what is left for others to take is not a part of the picture
     #[serde(skip)]
     replies: Vec<u8>,
@@ -242,6 +250,7 @@ impl Terminal {
             last_char: None,
             reversals: 0,
             title: String::new(),
+            titles: vec![],
             replies: vec![],
             events: vec![],
         };
@@ -310,6 +319,11 @@ impl Terminal {
         &self.state.title
     }
 
+    /// The colours before a program has changed them.
+    pub fn theme(&self) -> &Colors {
+        &self.state.theme
+    }
+
     /// Other colours of the window. Those a program has set stay.
     pub fn set_theme(&mut self, theme: Colors) {
         let State {
@@ -349,6 +363,7 @@ impl Terminal {
             styles,
             clusters,
             title,
+            titles,
             ..
         } = &self.state;
         let (columns, rows) = (size.columns, size.rows);
@@ -373,7 +388,11 @@ impl Terminal {
             && margins.1 < rows
             && tabs.len() == columns
             && keyboards.iter().all(|k| k.before.len() <= Keyboard::MAX)
-            && title.chars().count() <= MAX_TITLE
+            && titles.len() <= MAX_TITLES
+            && titles
+                .iter()
+                .chain([title])
+                .all(|t| t.chars().count() <= MAX_TITLE)
             && clusters
                 .parts()
                 .0
@@ -998,14 +1017,15 @@ impl State {
                 }
             }
             52 => {
-                let Some((_, data)) = rest.split_once(';') else {
+                let Some((where_to, data)) = rest.split_once(';') else {
                     return;
                 };
                 // "?" asks for the clipboard and is no base64: no answer
                 if let Some(bytes) = decode_base64(data)
                     && let Ok(text) = String::from_utf8(bytes)
                 {
-                    self.event(Event::Copy(text));
+                    let primary = where_to == "p";
+                    self.event(Event::Copy { text, primary });
                 }
             }
             104 if rest.is_empty() => self.colors.palette = self.theme.palette,
@@ -1032,7 +1052,7 @@ impl State {
 }
 
 /// `rgb:ff/80/00`, `rgb:ffff/8080/0000` or `#ff8000`.
-fn parse_color(text: &str) -> Option<Rgb> {
+pub fn parse_color(text: &str) -> Option<Rgb> {
     let part = |s: &str| {
         let value = u32::from_str_radix(s, 16).ok()?;
         let most = (1u32 << (4 * s.len().min(4))) - 1;
@@ -1258,6 +1278,24 @@ impl Handler for State {
                 }
                 _ => {}
             },
+            // 0 is the title and the name of the icon, 2 the title alone
+            (0, 0, b't') if matches!(csi.get(0, 0), 22 | 23) => {
+                match (csi.get(0, 0), csi.get(1, 0)) {
+                    (22, 0 | 2) => {
+                        if self.titles.len() == MAX_TITLES {
+                            self.titles.remove(0);
+                        }
+                        self.titles.push(self.title.clone());
+                    }
+                    (23, 0 | 2) => {
+                        if let Some(title) = self.titles.pop() {
+                            self.title = title;
+                            self.event(Event::Title);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             (0, 0, b't') => self.report_size(csi.get(0, 0)),
             (0, b' ', b'q') => {
                 let shape = csi.get(0, 0);

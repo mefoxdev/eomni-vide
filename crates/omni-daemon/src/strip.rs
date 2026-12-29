@@ -56,6 +56,20 @@ impl<T> Strip<T> {
         self.tabs.push(tab);
     }
 
+    /// One more pinned tab, before all others. The one shown stays shown.
+    pub fn pin(&mut self, tab: T) {
+        self.tabs.insert(0, tab);
+        self.pinned += 1;
+        self.active += 1;
+    }
+
+    /// Takes the first pinned tab away.
+    pub fn unpin(&mut self) -> Option<T> {
+        self.pinned = self.pinned.checked_sub(1)?;
+        self.active = self.active.saturating_sub(1);
+        Some(self.tabs.remove(0))
+    }
+
     pub fn show(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active = index;
@@ -151,5 +165,12 @@ mod tests {
         assert_eq!((strip.neighbour(-1), strip.neighbour(1)), (2, 1));
         strip.show(9);
         assert_eq!(strip.active(), 0);
+        // one more before it, and away again
+        strip.show(1);
+        strip.pin(7);
+        assert_eq!((row(&strip), strip.active()), (vec![7, 0, 1, 2], 2));
+        assert_eq!((strip.unpin(), strip.active()), (Some(7), 1));
+        assert_eq!((strip.unpin(), strip.unpin()), (Some(0), None));
+        assert_eq!((row(&strip), strip.active()), (vec![1, 2], 0));
     }
 }

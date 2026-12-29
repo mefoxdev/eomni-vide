@@ -131,6 +131,11 @@ impl Parser {
     /// A longer OSC, DCS or APC string is dropped whole.
     pub const MAX_STRING: usize = 1 << 20;
 
+    /// It is not in the middle of a sequence.
+    pub fn is_ground(&self) -> bool {
+        self.state == State::Ground
+    }
+
     /// Whether a parser that came from elsewhere can be used.
     pub(crate) fn is_sound(&self) -> bool {
         self.csi.len <= MAX_PARAMS

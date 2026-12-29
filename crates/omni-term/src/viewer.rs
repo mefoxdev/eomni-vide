@@ -81,6 +81,11 @@ impl Viewer {
         (self.top, self.selection) = (None, None);
     }
 
+    /// Something was begun with a button that is still down.
+    pub fn is_holding(&self) -> bool {
+        self.selecting || !self.buttons.is_empty()
+    }
+
     /// Scrolls by so many lines, up when below zero. True: there was room.
     pub fn scroll_by(&mut self, terminal: &Terminal, lines: f64) -> bool {
         let (first, screen) = bounds(terminal);

@@ -148,7 +148,13 @@ impl TerminalView {
 
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            Event::Copy { text, primary } => {
+                let text = ClipboardItem::new_string(text);
+                match primary {
+                    true => cx.write_to_primary(text),
+                    false => cx.write_to_clipboard(text),
+                }
+            }
             Event::Bell => {
                 self.rung = Some(Instant::now());
                 cx.emit(TerminalEvent::Bell);

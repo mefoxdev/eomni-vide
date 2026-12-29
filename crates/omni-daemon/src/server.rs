@@ -101,8 +101,10 @@ impl Daemon {
         let client = Arc::new(Client::new(Opener::Person, terminal));
         daemon.state.lock().clients.push(client.clone());
         thread::spawn(move || {
-            if let Err(e) = client.speak(&daemon, stream) {
-                eprintln!("omnid: {e}");
+            match client.speak(&daemon, stream) {
+                // it has gone with something still on its way to it
+                Err(e) if e.kind() != ErrorKind::ConnectionReset => eprintln!("omnid: {e}"),
+                _ => {}
             }
             daemon.change(|state| {
                 state.clients.retain(|c| !Arc::ptr_eq(c, &client));

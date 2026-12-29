@@ -226,7 +226,7 @@ mod tests {
             "\x1b[2P",
             "\x1b[3@",
             "\x1b[>5u",
-            "\x1b]0;a title\x07",
+            "\x1b]0;a title\x07\x1b[22;2t",
             "\x1b]4;1;#102030\x07",
             "\x1b(0qqx\x1b(B",
             "\x1b[4h",
