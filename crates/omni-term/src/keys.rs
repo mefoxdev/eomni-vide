@@ -2,7 +2,7 @@
 //!
 //! A shortcut means a key, not the letter the present language has on it. So
 //! an event carries both: `key` is the letter, `latin` is what Ctrl, Alt and
-//! the shortcuts of Omni go by. Ctrl+С is Ctrl+C in every layout.
+//! the shortcuts of omniterm and omni go by. Ctrl+С is Ctrl+C in every layout.
 //!
 //! Encodings: the old ones, and those of the Kitty keyboard protocol
 //! (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>) with all its flags.

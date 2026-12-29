@@ -85,7 +85,7 @@ impl Reply<'_> {
             // VT220 with ANSI colours
             Reply::DeviceAttributes => "\x1b[?62;22c".to_string(),
             Reply::SecondaryAttributes => "\x1b[>1;1;0c".to_string(),
-            Reply::Version => format!("\x1bP>|Omni {}\x1b\\", env!("CARGO_PKG_VERSION")),
+            Reply::Version => format!("\x1bP>|omniterm {}\x1b\\", env!("CARGO_PKG_VERSION")),
             Reply::Status => "\x1b[0n".to_string(),
             Reply::CursorPosition { row, column } => format!("\x1b[{row};{column}R"),
             Reply::Mode {

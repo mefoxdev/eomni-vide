@@ -16,3 +16,4 @@ pub mod reply;
 pub mod snapshot;
 pub mod style;
 pub mod terminal;
+pub mod viewer;

@@ -3,23 +3,25 @@
 use crate::frames::FrameLog;
 use crate::keyboard::Keyboard;
 use crate::paint::Painter;
-use crate::strip::Strip;
-use crate::theme::{BAR, BASE, BLUE, MAUVE, QUIET, RAISED, TEXT, YELLOW, theme};
+use crate::theme::{BAR, BASE, BLUE, QUIET, RAISED, TEXT, YELLOW, theme};
 use crate::view::{TerminalEvent, TerminalView};
 use gpui::{
     App, Bounds, Context, Div, Entity, EntityId, FocusHandle, KeyDownEvent, MouseButton, Pixels,
     ScrollHandle, SharedString, Stateful, Subscription, Window, canvas, div, prelude::*, px, rgb,
 };
-use omni_daemon::client::{Link, Session};
+use omni_daemon::client::{self, Link, Session};
 use omni_daemon::place;
-use omni_proto::{Open, Opener, SessionInfo};
+use omni_daemon::strip::Strip;
+use omni_proto::{Open, SessionInfo};
 use omni_term::keys::{Key, KeyEvent, Modifiers};
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{self, ErrorKind};
-use std::os::unix::process::CommandExt;
-use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
+
+/// The name by which the daemon knows whose sessions these are.
+const APP: &str = "omniterm";
 
 pub struct Tabs {
     painter: Rc<RefCell<Painter>>,
@@ -39,19 +41,19 @@ pub struct Tabs {
     frames: Option<FrameLog>,
 }
 
-enum Tab {
-    /// The place of the agent. It stays where it is, and it can be left out.
-    Agent,
-    Session(SessionTab),
-}
-
-struct SessionTab {
+struct Tab {
     view: Entity<TerminalView>,
-    by: Opener,
     program: String,
     /// It has called while another tab was shown.
     calls: bool,
     _events: Subscription,
+}
+
+/// What the next window needs to look like this one.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+struct Layout {
+    sessions: Vec<u64>,
+    shown: Option<u64>,
 }
 
 /// What lies over the terminal and waits for an answer.
@@ -115,12 +117,18 @@ impl Render for Dragged {
     }
 }
 
+/// What a new window begins with.
+struct Beginning {
+    link: Arc<Link>,
+    sessions: Vec<SessionInfo>,
+    shown: Option<u64>,
+}
+
 impl Tabs {
     pub fn new(
         painter: Painter,
         history: u32,
         program: Option<Vec<String>>,
-        agent: bool,
         frames: Option<FrameLog>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -132,7 +140,7 @@ impl Tabs {
             history,
             program,
             link: None,
-            strip: Strip::new(if agent { vec![Tab::Agent] } else { vec![] }),
+            strip: Strip::new(vec![]),
             scroll: ScrollHandle::new(),
             area: None,
             over: None,
@@ -147,7 +155,7 @@ impl Tabs {
     /// is to see the right one from the beginning.
     fn measured(&mut self, area: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let is_first = self.area.replace(area).is_none();
-        if is_first && self.sessions().next().is_none() {
+        if is_first && self.strip.is_empty() {
             self.begin(window, cx);
         }
     }
@@ -157,21 +165,27 @@ impl Tabs {
         let own = program.is_some();
         let first = self.request(program, window);
         cx.spawn_in(window, async move |tabs, cx| {
-            let link = cx.background_executor().spawn(async { join() }).await;
-            let joined = match link {
+            let link = cx
+                .background_executor()
+                .spawn(async { client::join() })
+                .await;
+            let begun = match link {
                 Ok(link) => begin(link, first, own).await,
                 Err(e) => Err(refusal(&e)),
             };
             // the window may have been closed meanwhile
-            _ = tabs.update_in(cx, |tabs, window, cx| match joined {
-                Ok((link, sessions)) => {
-                    tabs.link = Some(link);
-                    let is_over = sessions.is_empty();
-                    for info in sessions {
+            _ = tabs.update_in(cx, |tabs, window, cx| match begun {
+                Ok(beginning) => {
+                    tabs.link = Some(beginning.link);
+                    for info in beginning.sessions {
                         tabs.attach(info, window, cx);
                     }
-                    if is_over {
-                        tabs.leave_if_empty(cx);
+                    let shown = beginning.shown;
+                    let is_shown = |tab: &Tab| tab.view.read(cx).session() == shown;
+                    let place = tabs.strip.iter().position(is_shown);
+                    match place {
+                        Some(index) if shown.is_some() => tabs.show(index, window, cx),
+                        _ => tabs.leave_if_empty(cx),
                     }
                 }
                 Err(e) => tabs.ask(Over::Trouble(e), window, cx),
@@ -185,7 +199,7 @@ impl Tabs {
             return;
         };
         cx.spawn_in(window, async move |tabs, cx| {
-            let started = start(&link, open).await;
+            let started = link.start(open).await;
             _ = tabs.update_in(cx, |tabs, window, cx| match started {
                 Ok(Some(info)) => tabs.attach(info, window, cx),
                 Ok(None) => {}
@@ -201,33 +215,19 @@ impl Tabs {
     /// None: there is no room for a terminal.
     fn request(&self, program: Option<Vec<String>>, window: &Window) -> Option<Open> {
         let metrics = self.painter.borrow_mut().metrics(window);
-        Some(Open {
-            size: metrics.fit(self.area?.size, window.scale_factor())?,
-            history: self.history,
-            theme: theme(),
-            program,
-            // what is not UTF-8 cannot go through JSON
-            environment: Some(
-                std::env::vars_os()
-                    .filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?)))
-                    .collect(),
-            ),
-            directory: std::env::current_dir()
-                .ok()
-                .and_then(|d| Some(d.to_str()?.to_owned())),
-        })
+        let size = metrics.fit(self.area?.size, window.scale_factor())?;
+        Some(client::request(APP, size, self.history, theme(), program))
     }
 
     fn attach(&mut self, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) {
         let Some(link) = &self.link else { return };
-        let session = Session::attach(link, info.session, theme());
-        self.add(session, info.by, info.program, window, cx);
+        let session = Session::attach(link, info.session, theme(), false);
+        self.add(session, info.program, window, cx);
     }
 
     pub fn add(
         &mut self,
         session: Session,
-        by: Opener,
         program: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -240,13 +240,12 @@ impl Tabs {
         let events = cx.subscribe_in(&view, window, |tabs, view, event, window, cx| {
             tabs.heard(view, event, window, cx);
         });
-        self.strip.add(Tab::Session(SessionTab {
+        self.strip.add(Tab {
             view,
-            by,
             program,
             calls: false,
             _events: events,
-        }));
+        });
         self.show(self.strip.len() - 1, window, cx);
     }
 
@@ -265,7 +264,7 @@ impl Tabs {
             TerminalEvent::Title => self.name_window(window, cx),
             TerminalEvent::Bell => {
                 let shown = self.strip.active();
-                if let Some(Tab::Session(tab)) = self.strip.iter_mut().nth(index) {
+                if let Some(tab) = self.strip.iter_mut().nth(index) {
                     tab.calls = index != shown;
                 }
             }
@@ -274,30 +273,28 @@ impl Tabs {
         cx.notify();
     }
 
+    /// For the next window, should this one be closed or crash.
+    fn save_layout(&self, cx: &App) {
+        let number = |tab: &Tab| tab.view.read(cx).session();
+        let layout = Layout {
+            sessions: self.strip.iter().filter_map(number).collect(),
+            shown: self.strip.get(self.strip.active()).and_then(number),
+        };
+        if let (Some(link), Ok(layout)) = (&self.link, serde_json::to_value(layout)) {
+            link.save_layout(APP, layout);
+        }
+    }
+
     // ---- tabs ----
 
-    fn sessions(&self) -> impl Iterator<Item = &SessionTab> {
-        self.strip.iter().filter_map(|tab| match tab {
-            Tab::Agent => None,
-            Tab::Session(tab) => Some(tab),
-        })
-    }
-
     fn find(&self, view: EntityId) -> Option<usize> {
-        let is_it = |tab: &Tab| matches!(tab, Tab::Session(tab) if tab.view.entity_id() == view);
+        let is_it = |tab: &Tab| tab.view.entity_id() == view;
         self.strip.iter().position(is_it)
-    }
-
-    fn session(&self, index: usize) -> Option<&SessionTab> {
-        match self.strip.get(index)? {
-            Tab::Agent => None,
-            Tab::Session(tab) => Some(tab),
-        }
     }
 
     /// The terminal that is shown.
     pub fn active(&self) -> Option<&Entity<TerminalView>> {
-        Some(&self.session(self.strip.active())?.view)
+        Some(&self.strip.get(self.strip.active())?.view)
     }
 
     fn grant(&mut self, wish: Wish, window: &mut Window, cx: &mut Context<Self>) {
@@ -310,8 +307,7 @@ impl Tabs {
             Wish::Move(step) => {
                 if let Some(to) = active.checked_add_signed(step) {
                     self.strip.put(active, to);
-                    self.scroll.scroll_to_item(self.strip.active());
-                    cx.notify();
+                    self.show(self.strip.active(), window, cx);
                 }
             }
         }
@@ -320,10 +316,11 @@ impl Tabs {
     fn show(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.strip.show(index);
         let active = self.strip.active();
-        if let Some(Tab::Session(tab)) = self.strip.iter_mut().nth(active) {
+        if let Some(tab) = self.strip.iter_mut().nth(active) {
             tab.calls = false;
         }
         self.scroll.scroll_to_item(active);
+        self.save_layout(cx);
         self.name_window(window, cx);
         self.give_focus(window, cx);
         cx.notify();
@@ -341,15 +338,15 @@ impl Tabs {
 
     fn name_window(&self, window: &mut Window, cx: &App) {
         let title = match self.strip.get(self.strip.active()) {
-            Some(tab) => format!("{} — EoMNI ViDE", tab.title(cx)),
-            None => "EoMNI ViDE".into(),
+            Some(tab) => format!("{} — omniterm", tab.title(cx)),
+            None => "omniterm".into(),
         };
         window.set_window_title(&title);
     }
 
     /// Ends the session of a tab, but asks first if something runs in it.
     fn close(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(tab), Some(link)) = (self.session(index), self.link.clone()) else {
+        let (Some(tab), Some(link)) = (self.strip.get(index), self.link.clone()) else {
             return;
         };
         let id = tab.view.entity_id();
@@ -375,7 +372,7 @@ impl Tabs {
 
     fn end(&mut self, tab: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.find(tab) else { return };
-        if let Some(tab) = self.session(index) {
+        if let Some(tab) = self.strip.get(index) {
             tab.view.read(cx).end();
         }
         self.remove(index, window, cx);
@@ -383,7 +380,7 @@ impl Tabs {
 
     fn remove(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.save_frames(cx);
-        let Some(Tab::Session(tab)) = self.strip.remove(index) else {
+        let Some(tab) = self.strip.remove(index) else {
             return;
         };
         let gone = tab.view.entity_id();
@@ -403,13 +400,13 @@ impl Tabs {
     }
 
     fn leave_if_empty(&self, cx: &mut Context<Self>) {
-        if self.strip.len() == 0 {
+        if self.strip.is_empty() {
             cx.quit();
         }
     }
 
     pub fn save_frames(&self, cx: &App) {
-        for tab in self.sessions() {
+        for tab in self.strip.iter() {
             if let Some(frames) = &tab.view.read(cx).frames {
                 frames.save();
             }
@@ -420,7 +417,7 @@ impl Tabs {
 
     fn ask(&mut self, over: Over, window: &mut Window, cx: &mut Context<Self>) {
         if let Over::Trouble(why) | Over::Notice(why) = &over {
-            eprintln!("omni: {why}");
+            eprintln!("omniterm: {why}");
         }
         self.over = Some(over);
         self.give_focus(window, cx);
@@ -440,14 +437,11 @@ impl Tabs {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         for key in cx.global_mut::<Keyboard>().down(event) {
-            if self.over.is_some() {
-                match key.event.key {
-                    Key::Enter => self.answer(true, window, cx),
-                    Key::Escape => self.answer(false, window, cx),
-                    _ => {}
-                }
-            } else if let Some(wish) = Wish::of(&key.event) {
-                self.grant(wish, window, cx);
+            match key.event.key {
+                _ if self.over.is_none() => {}
+                Key::Enter => self.answer(true, window, cx),
+                Key::Escape => self.answer(false, window, cx),
+                _ => {}
             }
         }
         cx.stop_propagation();
@@ -504,22 +498,7 @@ impl Tabs {
         let is_active = index == self.strip.active();
         let title: SharedString = tab.title(cx).into();
         let group: SharedString = format!("tab {index}").into();
-        let dot = |color: u32| div().flex_none().size(px(7.)).rounded_full().bg(rgb(color));
-        let body = div()
-            .id(("tab", index))
-            .group(group.clone())
-            .h_full()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .text_color(rgb(if is_active { TEXT } else { QUIET }))
-            .bg(rgb(if is_active { BASE } else { BAR }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |tabs, _, window, cx| tabs.show(index, window, cx)),
-            );
+        let id = tab.view.entity_id();
         // both ends tell tabs apart: the host is at the beginning and the
         // directory at the end
         let name = div()
@@ -529,10 +508,11 @@ impl Tabs {
             .whitespace_nowrap()
             .text_ellipsis_middle()
             .child(title.clone());
-        let Tab::Session(tab) = tab else {
-            return body.child(dot(MAUVE)).child(name);
-        };
-        let id = tab.view.entity_id();
+        let dot = div()
+            .flex_none()
+            .size(px(7.))
+            .rounded_full()
+            .bg(rgb(YELLOW));
         let cross = div()
             .id(("close", index))
             .flex_none()
@@ -544,21 +524,31 @@ impl Tabs {
             .when(!is_active, |cross| {
                 cross
                     .invisible()
-                    .group_hover(group, |style| style.visible())
+                    .group_hover(group.clone(), |style| style.visible())
             })
             .child("×")
             // the tab is not to be shown first
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |tabs, _, window, cx| tabs.close(index, window, cx)));
-        body.w(px(180.))
-            .when(tab.by == Opener::Agent, |body| {
-                // drawn by us and not a part of the title: a program cannot
-                // give itself this mark
-                body.child(div().flex_none().text_color(rgb(MAUVE)).child("◆"))
-            })
-            .when(tab.calls, |body| body.child(dot(YELLOW)))
+        div()
+            .id(("tab", index))
+            .group(group)
+            .h_full()
+            .w(px(180.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .text_color(rgb(if is_active { TEXT } else { QUIET }))
+            .bg(rgb(if is_active { BASE } else { BAR }))
+            .when(tab.calls, |body| body.child(dot))
             .child(name)
             .child(cross)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |tabs, _, window, cx| tabs.show(index, window, cx)),
+            )
             .on_mouse_up(
                 MouseButton::Middle,
                 cx.listener(move |tabs, _, window, cx| tabs.close(index, window, cx)),
@@ -615,47 +605,52 @@ impl Tabs {
 
 impl Tab {
     fn title(&self, cx: &App) -> String {
-        let Tab::Session(tab) = self else {
-            return "Videops".into();
-        };
-        let title = tab.view.read(cx).title();
+        let title = self.view.read(cx).title();
         if title.trim().is_empty() {
-            tab.program.clone()
+            self.program.clone()
         } else {
             title
         }
     }
 }
 
-/// Sessions nobody looks at come back with a new window. With a program of its
-/// own, or when there is none, one more is started.
-async fn begin(
-    link: Arc<Link>,
-    open: Option<Open>,
-    own: bool,
-) -> Result<(Arc<Link>, Vec<SessionInfo>), String> {
-    let known = link.sessions().await?;
-    let mut lonely: Vec<_> = known.into_iter().filter(|s| s.windows == 0).collect();
-    if own || lonely.is_empty() {
-        let open = open.ok_or("окно слишком маленькое для терминала")?;
-        lonely = start(&link, open).await?.into_iter().collect();
+/// Sessions of omniterm nobody looks at come back with a new window, in the
+/// order the last ones had. With a program of its own, or when there is none,
+/// one more is started.
+async fn begin(link: Arc<Link>, open: Option<Open>, own: bool) -> Result<Beginning, String> {
+    if !own {
+        let layouts = link.take_layouts(APP).await?;
+        let layouts: Vec<Layout> = layouts
+            .into_iter()
+            .filter_map(|layout| serde_json::from_value(layout).ok())
+            .collect();
+        let known = link.sessions().await?.into_iter();
+        let lonely = known.filter(|info| info.windows == 0 && info.app == APP);
+        let sessions = in_order(lonely.collect(), &layouts);
+        if !sessions.is_empty() {
+            let shown = layouts.last().and_then(|layout| layout.shown);
+            return Ok(Beginning {
+                link,
+                sessions,
+                shown,
+            });
+        }
     }
-    Ok((link, lonely))
+    let open = open.ok_or("окно слишком маленькое для терминала")?;
+    let sessions = link.start(open).await?.into_iter().collect();
+    Ok(Beginning {
+        link,
+        sessions,
+        shown: None,
+    })
 }
 
-/// None: the program has ended already.
-async fn start(link: &Link, open: Open) -> Result<Option<SessionInfo>, String> {
-    let number = link.start(open).await?;
-    let known = link.sessions().await?;
-    Ok(known.into_iter().find(|info| info.session == number))
-}
-
-/// This very program is the daemon too when it is told so: a daemon that is
-/// started here is always of the same build.
-fn join() -> io::Result<Arc<Link>> {
-    let mut daemon = Command::new(std::env::current_exe()?);
-    daemon.arg0("omnid").arg("--daemon");
-    Link::open(&place::directory()?, daemon)
+/// Those a layout knows come first, the others after them as they were opened.
+fn in_order(mut sessions: Vec<SessionInfo>, layouts: &[Layout]) -> Vec<SessionInfo> {
+    let known: Vec<u64> = layouts.iter().flat_map(|l| l.sessions.clone()).collect();
+    let place = |info: &SessionInfo| known.iter().position(|&n| n == info.session);
+    sessions.sort_by_key(|info| (place(info).unwrap_or(usize::MAX), info.session));
+    sessions
 }
 
 fn refusal(e: &io::Error) -> String {
@@ -684,18 +679,9 @@ impl Render for Tabs {
             },
             |_, (), _, _| {},
         );
-        let page = match self.strip.get(self.strip.active()) {
-            Some(Tab::Session(tab)) => Some(tab.view.clone().into_any_element()),
-            Some(Tab::Agent) => Some(
-                div()
-                    .p_8()
-                    .text_color(rgb(QUIET))
-                    .child("Здесь будет агент Videops. Его пока нет.")
-                    .into_any_element(),
-            ),
-            None => None,
-        };
-        let bar = self.render_bar(height, cx);
+        let page = self.active().cloned();
+        // one tab needs no bar, and a program in it may well have its own
+        let bar = (self.strip.len() > 1).then(|| self.render_bar(height, cx));
         let over = self.over.as_ref().map(|over| self.render_over(over, cx));
         let area = div()
             .relative()
@@ -716,7 +702,7 @@ impl Render for Tabs {
                     .track_focus(&self.focus)
                     .on_key_down(cx.listener(Self::key_down))
             })
-            .child(bar)
+            .children(bar)
             .child(area)
     }
 }
@@ -724,6 +710,7 @@ impl Render for Tabs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omni_proto::Opener;
     use omni_term::keys::Latin;
 
     #[test]
@@ -746,5 +733,28 @@ mod tests {
         assert_eq!(Wish::of(&plain), None);
         let third = KeyEvent::new(Key::Char('3'), Modifiers::CONTROL_SHIFT);
         assert_eq!(Wish::of(&third), Some(Wish::Show(2)));
+    }
+
+    #[test]
+    fn the_order_of_the_last_window_comes_back() {
+        let info = |session| SessionInfo {
+            session,
+            by: Opener::Person,
+            app: APP.into(),
+            windows: 0,
+            is_here: false,
+            title: String::new(),
+            program: "sh".into(),
+            running: None,
+        };
+        let layout = |sessions: &[u64]| Layout {
+            sessions: sessions.into(),
+            shown: None,
+        };
+        // 9 has ended, and nobody has saved 2 and 4
+        let layouts = [layout(&[5, 9, 1]), layout(&[3])];
+        let sessions = in_order((1..=5).map(info).collect(), &layouts);
+        let numbers: Vec<u64> = sessions.iter().map(|info| info.session).collect();
+        assert_eq!(numbers, [5, 1, 3, 2, 4]);
     }
 }

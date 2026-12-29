@@ -4,7 +4,7 @@ members = [
     "crates/omni-term",
     "crates/omni-proto",
     "crates/omni-daemon",
-    "crates/omni-app",
+    "crates/omniterm",
 ]
 
 [workspace.package]

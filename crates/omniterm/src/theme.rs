@@ -23,5 +23,3 @@ pub const RAISED: u32 = 0x313244;
 pub const QUIET: u32 = 0x9399b2;
 pub const YELLOW: u32 = 0xf9e2af;
 pub const BLUE: u32 = 0x89b4fa;
-/// Belongs to the agent.
-pub const MAUVE: u32 = 0xcba6f7;

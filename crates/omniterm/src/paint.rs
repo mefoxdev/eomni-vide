@@ -443,7 +443,7 @@ impl Painter {
             });
         }
         if let Some(e) = failed {
-            eprintln!("omni: something was not drawn: {e}");
+            eprintln!("omniterm: something was not drawn: {e}");
         }
     }
 }

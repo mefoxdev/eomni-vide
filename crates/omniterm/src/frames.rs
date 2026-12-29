@@ -32,7 +32,7 @@ impl FrameLog {
             _ = writeln!(out, "{at} {}", end.duration_since(*start).as_micros());
         }
         if let Err(e) = std::fs::write(&self.path, out) {
-            eprintln!("omni: the frames were not saved: {e}");
+            eprintln!("omniterm: the frames were not saved: {e}");
         }
     }
 }

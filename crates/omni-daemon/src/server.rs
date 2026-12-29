@@ -2,6 +2,7 @@
 
 use crate::outbox::{Item, Next, Outbox, Signal};
 use crate::place::{self, Place};
+use crate::pty::terminal_of;
 use crate::session::Session;
 use omni_proto::frame::{self, CONTROL, MAX_PAYLOAD};
 use omni_proto::{Action, Frame, Kind, Message, Opener, VERSION};
@@ -68,8 +69,13 @@ struct State {
     sessions: BTreeMap<u64, Arc<Session>>,
     /// Numbers are never given twice.
     last: u64,
-    clients: usize,
+    clients: Vec<Arc<Client>>,
+    /// Of windows that have gone: the app and what it wants to find again.
+    layouts: VecDeque<(String, Value)>,
 }
+
+/// Nobody comes for more.
+const MAX_LAYOUTS: usize = 64;
 
 impl Daemon {
     /// `idle` is called when the last session has ended and the last client
@@ -83,26 +89,75 @@ impl Daemon {
 
     /// Speaks with a client on threads of its own.
     pub fn serve(self: &Arc<Self>, stream: UnixStream) {
+        let terminal = terminal_of_peer(&stream);
+        self.serve_from(stream, terminal);
+    }
+
+    /// `terminal`: the one the client runs in.
+    pub(crate) fn serve_from(self: &Arc<Self>, stream: UnixStream, terminal: Option<u64>) {
         let daemon = self.clone();
-        daemon.state.lock().clients += 1;
+        // Everyone who comes through this socket is the person: the agent
+        // will be a part of the daemon and will not need one.
+        let client = Arc::new(Client::new(Opener::Person, terminal));
+        daemon.state.lock().clients.push(client.clone());
         thread::spawn(move || {
-            // Everyone who comes through this socket is the person: the agent
-            // will be a part of the daemon and will not need one.
-            if let Err(e) = Client::speak(&daemon, stream, Opener::Person) {
+            if let Err(e) = client.speak(&daemon, stream) {
                 eprintln!("omnid: {e}");
             }
-            daemon.change(|state| state.clients -= 1);
+            daemon.change(|state| {
+                state.clients.retain(|c| !Arc::ptr_eq(c, &client));
+                if let Some(layout) = client.layout.lock().take() {
+                    state.layouts.push_back(layout);
+                }
+                if state.layouts.len() > MAX_LAYOUTS {
+                    state.layouts.pop_front();
+                }
+            });
         });
+    }
+
+    /// Those who watch are told that the list of sessions is another one.
+    fn tell(&self) {
+        for client in &self.state.lock().clients {
+            if client.watches.load(Ordering::Relaxed) {
+                client.changed.store(true, Ordering::Relaxed);
+                client.wake.raise();
+            }
+        }
+    }
+
+    /// Whether a client in this session would see itself in that one: the one
+    /// may show the other through any number of clients between them.
+    fn shows_itself(&self, terminal: Option<u64>, session: &Arc<Session>) -> bool {
+        let clients = self.state.lock().clients.clone();
+        let mut seen: Vec<Arc<Session>> = vec![];
+        let mut next = vec![session.clone()];
+        while let Some(session) = next.pop() {
+            if session.is_terminal(terminal) {
+                return true;
+            }
+            if seen.iter().any(|s| s.number == session.number) {
+                continue;
+            }
+            for client in clients.iter().filter(|c| session.is_terminal(c.terminal)) {
+                let streams = client.streams.lock();
+                let nested = streams.values().filter(|stream| stream.nested);
+                next.extend(nested.map(|stream| stream.session.clone()));
+            }
+            seen.push(session);
+        }
+        false
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state.lock();
         let result = change(&mut state);
-        let is_idle = state.clients == 0 && state.sessions.is_empty();
+        let is_idle = state.clients.is_empty() && state.sessions.is_empty();
         drop(state);
         if is_idle {
             (self.idle)();
         }
+        self.tell();
         result
     }
 
@@ -116,7 +171,7 @@ impl Daemon {
         match action {
             Action::SessionList => {
                 let all: Vec<_> = self.state.lock().sessions.values().cloned().collect();
-                let infos: Vec<_> = all.iter().map(|session| session.info()).collect();
+                let infos: Vec<_> = all.iter().map(|s| s.info(client.terminal)).collect();
                 Ok(json!({ "sessions": infos }))
             }
             Action::SessionOpen(open) => {
@@ -127,9 +182,18 @@ impl Daemon {
                 let ended = move |session: &Session| {
                     daemon.change(|state| state.sessions.remove(&session.number));
                 };
-                let session = Session::open(number, client.who, open, ended).map_err(said)?;
+                let teller = Arc::downgrade(self);
+                let renamed = move || {
+                    if let Some(daemon) = teller.upgrade() {
+                        daemon.tell();
+                    }
+                };
+                let session = Session::open(number, client.who, open, renamed, ended);
+                let session = session.map_err(said)?;
                 state.last = number;
                 state.sessions.insert(number, session);
+                drop(state);
+                self.tell();
                 Ok(json!({ "session": number }))
             }
             Action::SessionAttach {
@@ -137,8 +201,12 @@ impl Daemon {
                 stream,
                 theme,
                 input,
+                nested,
             } => {
                 let session = self.session(session)?;
+                if nested && self.shows_itself(client.terminal, &session) {
+                    return Err("this session shows the one that asks for it".into());
+                }
                 let mut streams = client.streams.lock();
                 if stream == CONTROL || streams.contains_key(&stream) {
                     return Err(format!("stream {stream} is taken"));
@@ -149,9 +217,12 @@ impl Daemon {
                     session,
                     outbox,
                     input,
+                    nested,
                     credit: AtomicI64::new(0),
                 };
                 streams.insert(stream, Arc::new(stream_of));
+                drop(streams);
+                self.tell();
                 Ok(Value::Null)
             }
             Action::SessionResize { session, size } => {
@@ -162,6 +233,22 @@ impl Daemon {
                 self.session(session)?.close();
                 Ok(Value::Null)
             }
+            Action::SessionWatch => {
+                client.watches.store(true, Ordering::Relaxed);
+                Ok(Value::Null)
+            }
+            Action::LayoutSave { app, layout } => {
+                *client.layout.lock() = Some((app, layout));
+                Ok(Value::Null)
+            }
+            Action::LayoutTake { app } => {
+                let mut state = self.state.lock();
+                let all = std::mem::take(&mut state.layouts);
+                let (own, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|(a, _)| *a == app);
+                state.layouts = others.into();
+                let own: Vec<_> = own.into_iter().map(|(_, layout)| layout).collect();
+                Ok(json!({ "layouts": own }))
+            }
         }
     }
 }
@@ -169,6 +256,12 @@ impl Daemon {
 /// One connection.
 struct Client {
     who: Opener,
+    /// The terminal it runs in.
+    terminal: Option<u64>,
+    watches: AtomicBool,
+    /// The list has changed, and it was not told of it yet.
+    changed: AtomicBool,
+    layout: Mutex<Option<(String, Value)>>,
     messages: Mutex<VecDeque<Message>>,
     streams: Mutex<BTreeMap<u32, Arc<Stream>>>,
     gone: AtomicBool,
@@ -179,6 +272,7 @@ struct Stream {
     session: Arc<Session>,
     outbox: Arc<Outbox>,
     input: bool,
+    nested: bool,
     /// Bytes the client is ready for.
     credit: AtomicI64,
 }
@@ -186,7 +280,21 @@ struct Stream {
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
 impl Client {
-    fn speak(daemon: &Arc<Daemon>, stream: UnixStream, who: Opener) -> io::Result<()> {
+    fn new(who: Opener, terminal: Option<u64>) -> Client {
+        Client {
+            who,
+            terminal,
+            watches: AtomicBool::new(false),
+            changed: AtomicBool::new(false),
+            layout: Mutex::default(),
+            messages: Mutex::default(),
+            streams: Mutex::default(),
+            gone: AtomicBool::new(false),
+            wake: Arc::default(),
+        }
+    }
+
+    fn speak(self: &Arc<Self>, daemon: &Arc<Daemon>, stream: UnixStream) -> io::Result<()> {
         let mut from = BufReader::new(stream.try_clone()?);
         let mut to = stream.try_clone()?;
         send(&mut to, &Message::Hello { version: VERSION })?;
@@ -200,30 +308,23 @@ impl Client {
             }
             Some(_) => return Err(invalid("the client did not say hello")),
         }
-        let client = Arc::new(Client {
-            who,
-            messages: Mutex::default(),
-            streams: Mutex::default(),
-            gone: AtomicBool::new(false),
-            wake: Arc::default(),
-        });
-        let writer = client.clone();
+        let writer = self.clone();
         let writes = thread::spawn(move || {
             if writer.write(&mut to).is_err() {
                 // the thread that reads must learn of it
                 _ = to.shutdown(Shutdown::Both);
             }
         });
-        let result = client.read(daemon, &mut from);
+        let result = self.read(daemon, &mut from);
 
-        for (_, stream) in std::mem::take(&mut *client.streams.lock()) {
+        for (_, stream) in std::mem::take(&mut *self.streams.lock()) {
             stream.session.detach(&stream.outbox);
         }
         // it may have said all it had to say and still wait for the answers,
         // but it is not waited for if it does not take them
         _ = stream.set_write_timeout(Some(LAST_WORDS));
-        client.gone.store(true, Ordering::Relaxed);
-        client.wake.raise();
+        self.gone.store(true, Ordering::Relaxed);
+        self.wake.raise();
         _ = writes.join();
         _ = stream.shutdown(Shutdown::Both);
         result
@@ -265,6 +366,7 @@ impl Client {
                 Kind::Close => {
                     self.streams.lock().remove(&frame.stream);
                     stream.session.detach(&stream.outbox);
+                    daemon.tell();
                 }
                 _ => return Err(invalid("a client may not send this in a stream")),
             }
@@ -303,7 +405,11 @@ impl Client {
     }
 
     fn next_message(&self) -> Option<Message> {
-        self.messages.lock().pop_front()
+        let message = self.messages.lock().pop_front();
+        message.or_else(|| {
+            let changed = self.changed.swap(false, Ordering::Relaxed);
+            changed.then_some(Message::Changed)
+        })
     }
 
     /// False: there is nothing to send, or the client is not ready.
@@ -336,6 +442,11 @@ impl Client {
         }
         Ok(true)
     }
+}
+
+fn terminal_of_peer(stream: &UnixStream) -> Option<u64> {
+    let peer = rustix::net::sockopt::socket_peercred(stream).ok()?;
+    terminal_of(peer.pid.as_raw_nonzero().get())
 }
 
 pub(crate) fn send(to: &mut impl Write, message: &Message) -> io::Result<()> {

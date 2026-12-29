@@ -14,9 +14,10 @@ use gpui::{
 use omni_daemon::client::Session;
 use omni_term::input;
 use omni_term::keys::{self, Key, KeyEvent, Kind, Modifiers};
-use omni_term::mouse::{self, Action, Button};
+use omni_term::mouse::{self, Button};
 use omni_term::style::Rgb;
-use omni_term::terminal::{Event, Mouse, Size};
+use omni_term::terminal::{Event, Terminal};
+use omni_term::viewer::{self, Done, Viewer};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -35,16 +36,11 @@ pub enum TerminalEvent {
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
-/// A place in the text: a line of the grid and a column.
-type Place = (u64, usize);
-
 pub struct TerminalView {
     session: Session,
     focus: FocusHandle,
     painter: Rc<RefCell<Painter>>,
-    /// The top line of the window, when it is not at the end.
-    top: Option<f64>,
-    selection: Option<(Place, Place)>,
+    viewer: Viewer,
     marked: Option<String>,
     /// Keys the program has been told of and that are still down.
     pressed: Vec<u32>,
@@ -52,8 +48,6 @@ pub struct TerminalView {
     /// The size the daemon was asked for. The terminal may have another: there
     /// can be another window that shows it.
     wanted: Option<omni_proto::Size>,
-    /// The size at the last frame.
-    size: Option<Size>,
     frame: Rc<Frame>,
     /// Since when a program has been drawing in secret (mode 2026).
     held: Option<Instant>,
@@ -62,14 +56,6 @@ pub struct TerminalView {
     reversed: bool,
     /// When the program last called for attention.
     rung: Option<Instant>,
-    /// The left button is down and text is being selected.
-    selecting: bool,
-    /// Buttons the program has been told of and that are still down.
-    buttons: Vec<Button>,
-    /// The cell the program believes the mouse is over.
-    pointed: Option<(usize, usize)>,
-    /// What the wheel has moved, across and down, and was not enough to send.
-    unsent: (f64, f64),
     pub pictures: Vec<Picture>,
     pub frames: Option<FrameLog>,
 }
@@ -127,22 +113,16 @@ impl TerminalView {
             session,
             focus,
             painter,
-            top: None,
-            selection: None,
+            viewer: Viewer::default(),
             marked: None,
             pressed: vec![],
             metrics: None,
             wanted: None,
-            size: None,
             frame: Rc::default(),
             held: None,
             reversal: (0, Instant::now()),
             reversed: false,
             rung: None,
-            selecting: false,
-            buttons: vec![],
-            pointed: None,
-            unsent: (0., 0.),
             pictures: vec![],
             frames: None,
         }
@@ -178,17 +158,8 @@ impl TerminalView {
         }
     }
 
-    /// Scrolls by so many lines, up when below zero. True: there was room.
-    pub fn scroll_by(&mut self, lines: f64) -> bool {
-        let terminal = self.session.terminal.lock();
-        let (first, end) = (
-            terminal.grid().first_line() as f64,
-            terminal.grid().screen_line() as f64,
-        );
-        let old = self.top.unwrap_or(end);
-        let new = (old + lines).clamp(first, end);
-        self.top = (new < end).then_some(new);
-        new != old
+    pub fn scroll_by(&mut self, lines: f64) {
+        self.viewer.scroll_by(&self.session.terminal.lock(), lines);
     }
 
     /// The colour behind the text. Decides if the screen is shown reversed.
@@ -239,16 +210,10 @@ impl TerminalView {
         } else {
             self.held = None;
         }
-        if self.size.replace(terminal.size()) != Some(terminal.size()) {
-            // lines have new numbers
-            (self.selection, self.top) = (None, None);
-        }
-        let grid = terminal.grid();
-        let (first, screen) = (grid.first_line() as f64, grid.screen_line() as f64);
+        self.viewer.look(&terminal);
         let view = View {
-            // what was at the top may have left the history
-            top: self.top.map_or(screen, |top| top.max(first)),
-            selection: self.selection.map(in_order),
+            top: self.viewer.top(&terminal),
+            selection: self.viewer.selection(),
             marked: self.marked.as_deref(),
             focused: self.focus.is_focused(window) && window.is_window_active(),
             reversed: self.reversed,
@@ -292,7 +257,7 @@ impl TerminalView {
         }
     }
 
-    /// The shortcuts of Omni itself. True: it was one.
+    /// The shortcuts of omniterm itself. True: it was one.
     fn shortcut(&mut self, key: &KeyEvent, cx: &mut Context<Self>) -> bool {
         if key.is(Modifiers::CONTROL_SHIFT, Key::Char('c')) {
             self.copy(cx);
@@ -334,7 +299,7 @@ impl TerminalView {
     /// Typing goes back to the end of the text.
     fn type_in(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         self.session.write(&bytes);
-        (self.top, self.selection) = (None, None);
+        self.viewer.typed();
         cx.notify();
     }
 
@@ -354,55 +319,36 @@ impl TerminalView {
     // ---- the mouse ----
 
     fn selected(&self) -> Option<String> {
-        let (from, to) = in_order(self.selection?);
-        Some(self.session.terminal.lock().text(from, to))
+        self.viewer.selected(&self.session.terminal.lock())
     }
 
-    fn place(&self, at: Point<Pixels>) -> Option<Place> {
-        let (metrics, bounds) = self.metrics?;
-        let terminal = self.session.terminal.lock();
-        let screen = terminal.grid().screen_line() as f64;
-        let y = f64::from((at.y - bounds.top()).max(Pixels::ZERO) / metrics.cell.height);
-        let x = (at.x - bounds.left()).max(Pixels::ZERO) / metrics.cell.width;
-        let line = (self.top.unwrap_or(screen) + y) as u64;
-        let last = terminal.size().columns - 1;
-        Some((line, (x as usize).min(last)))
-    }
-
-    /// The mouse belongs to the program, if it wants it. With Shift it is
-    /// always the person's, and so is it over the history, which the program
-    /// knows nothing of.
-    fn is_programs(&self, held: gpui::Modifiers) -> bool {
-        let wanted = self.session.terminal.lock().modes().mouse != Mouse::Off;
-        wanted && !held.shift && self.top.is_none()
-    }
-
-    fn tell(&mut self, action: Action, at: Point<Pixels>, held: gpui::Modifiers) {
+    /// Hands what the mouse did to the viewer. False: it was of no use there.
+    fn mouse(
+        &mut self,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+        what: impl FnOnce(&mut Viewer, &Terminal, viewer::Point) -> Done,
+    ) -> bool {
         let Some((metrics, bounds)) = self.metrics else {
-            return;
+            return false;
         };
-        let (modes, size) = {
-            let terminal = self.session.terminal.lock();
-            (terminal.modes(), terminal.size())
+        let at = viewer::Point {
+            x: f64::from((at.x - bounds.left()) / metrics.cell.width),
+            y: f64::from((at.y - bounds.top()) / metrics.cell.height),
         };
-        // a button that is held is followed outside the window too
-        let cell = |at: Pixels, one: Pixels, count: usize| {
-            ((at.max(Pixels::ZERO) / one) as usize).min(count - 1)
-        };
-        let x = cell(at.x - bounds.left(), metrics.cell.width, size.columns);
-        let y = cell(at.y - bounds.top(), metrics.cell.height, size.rows);
-        let was = self.pointed.replace((x, y));
-        if matches!(action, Action::Move(_)) && was == Some((x, y)) {
-            return;
+        let done = what(&mut self.viewer, &self.session.terminal.lock(), at);
+        match done {
+            Done::Nothing => return false,
+            Done::Redraw => {}
+            Done::Send(bytes) => {
+                self.session.write(&bytes);
+                // the terminal itself does not change of it
+                return true;
+            }
+            Done::Selected(text) => cx.write_to_primary(ClipboardItem::new_string(text)),
         }
-        let held = Modifiers {
-            shift: held.shift,
-            alt: held.alt,
-            control: held.control,
-            ..Modifiers::NONE
-        };
-        self.session
-            .write(&mouse::encode(action, x, y, held, modes));
+        cx.notify();
+        true
     }
 
     fn tell_focus(&mut self, has: bool) {
@@ -411,112 +357,56 @@ impl TerminalView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_programs(event.modifiers) {
-            let button = button(event.button);
-            self.buttons.push(button);
-            self.tell(Action::Press(button), event.position, event.modifiers);
-            self.selection = None;
-        } else if event.button == MouseButton::Left {
-            self.selecting = true;
-            self.selection = self.place(event.position).map(|p| (p, p));
-        } else if event.button == MouseButton::Middle {
+        let (button, held) = (button(event.button), modifiers(event.modifiers));
+        let used = self.mouse(event.position, cx, |viewer, terminal, at| {
+            viewer.press(terminal, button, at, held)
+        });
+        if !used && button == Button::Middle {
             self.paste_from(cx.read_from_primary(), cx);
         }
+        // a selection may have gone
         cx.notify();
     }
 
-    /// `inside`: the mouse is over the terminal. What has begun there goes on
-    /// outside of it.
     fn mouse_move(&mut self, event: &MouseMoveEvent, inside: bool, cx: &mut Context<Self>) {
-        if self.selecting {
-            if let (Some((from, _)), Some(to)) = (self.selection, self.place(event.position)) {
-                self.selection = Some((from, to));
-                cx.notify();
-            }
-        } else if let Some(&button) = self.buttons.last() {
-            let action = Action::Move(Some(button));
-            self.tell(action, event.position, event.modifiers);
-        } else if inside && self.is_programs(event.modifiers) {
-            self.tell(Action::Move(None), event.position, event.modifiers);
-        }
+        let held = modifiers(event.modifiers);
+        self.mouse(event.position, cx, |viewer, terminal, at| {
+            viewer.moved(terminal, at, inside, held)
+        });
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        let released = button(event.button);
-        if let Some(at) = self.buttons.iter().position(|&b| b == released) {
-            self.buttons.remove(at);
-            self.tell(Action::Release(released), event.position, event.modifiers);
-        } else if self.selecting && released == Button::Left {
-            self.selecting = false;
-            match self.selection {
-                // a click selects nothing
-                Some((from, to)) if from == to => self.selection = None,
-                _ => {
-                    if let Some(text) = self.selected() {
-                        cx.write_to_primary(ClipboardItem::new_string(text));
-                    }
-                }
-            }
-            cx.notify();
-        }
+        let (button, held) = (button(event.button), modifiers(event.modifiers));
+        self.mouse(event.position, cx, |viewer, terminal, at| {
+            viewer.release(terminal, button, at, held)
+        });
     }
 
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some((metrics, _)) = self.metrics else {
             return;
         };
-        let (mut across, mut down) = match event.delta {
+        // one step of the wheel is three lines for GPUI too
+        let (across, down) = match event.delta {
             ScrollDelta::Lines(delta) => (-f64::from(delta.x), -f64::from(delta.y)),
             ScrollDelta::Pixels(delta) => (
                 -f64::from(delta.x / metrics.cell.width),
                 -f64::from(delta.y / metrics.cell.height),
             ),
         };
-        if event.modifiers.shift {
-            // GPUI turns the wheel sideways with Shift, which here means
-            // that the program is not to get it
-            (across, down) = (0., across + down);
-        }
-        if self.is_programs(event.modifiers) {
-            let steps = |rest: &mut f64, moved: f64, back: Button, on: Button| {
-                let count = whole_lines(rest, moved / LINES_OF_A_STEP);
-                let button = if count < 0 { back } else { on };
-                (button, count.unsigned_abs())
-            };
-            let (mut x, mut y) = self.unsent;
-            let turned = [
-                steps(&mut y, down, Button::WheelUp, Button::WheelDown),
-                steps(&mut x, across, Button::WheelLeft, Button::WheelRight),
-            ];
-            self.unsent = (x, y);
-            for (button, count) in turned {
-                for _ in 0..count {
-                    self.tell(Action::Press(button), event.position, event.modifiers);
-                }
-            }
-            return;
-        }
-        let (modes, alternate) = {
-            let terminal = self.session.terminal.lock();
-            (terminal.modes(), terminal.is_alternate())
+        let held = modifiers(event.modifiers);
+        // GPUI turns the wheel sideways with Shift, which here means that the
+        // program is not to get it
+        let moved = if held.shift {
+            (0., across + down)
+        } else {
+            (across, down)
         };
-        if alternate {
-            // a full screen program has no history: it gets the arrows
-            if modes.alternate_scroll && !event.modifiers.shift {
-                let count = whole_lines(&mut self.unsent.1, down);
-                let key = if count < 0 { Key::Up } else { Key::Down };
-                let arrow = keys::encode(&KeyEvent::new(key, Modifiers::NONE), modes);
-                self.session.write(&arrow.repeat(count.unsigned_abs()));
-            }
-        } else if self.scroll_by(down) {
-            cx.notify();
-        }
+        self.mouse(event.position, cx, |viewer, terminal, at| {
+            viewer.wheel(terminal, moved, at, held)
+        });
     }
 }
-
-/// GPUI makes so many lines of one step of the wheel, and moves as much more
-/// for a finger. A program counts steps by itself.
-const LINES_OF_A_STEP: f64 = 3.;
 
 fn button(button: MouseButton) -> Button {
     match button {
@@ -528,15 +418,13 @@ fn button(button: MouseButton) -> Button {
     }
 }
 
-/// How many whole lines to go. A touchpad moves by a pixel or two at a time:
-/// what is less than a line waits in `rest` for more, unless it turns back.
-fn whole_lines(rest: &mut f64, moved: f64) -> isize {
-    if *rest * moved < 0. {
-        *rest = 0.;
+fn modifiers(held: gpui::Modifiers) -> Modifiers {
+    Modifiers {
+        shift: held.shift,
+        alt: held.alt,
+        control: held.control,
+        ..Modifiers::NONE
     }
-    let all = (*rest + moved).clamp(-50., 50.);
-    *rest = all.fract();
-    all.trunc() as isize
 }
 
 /// How well the sign of the bell is seen so long after the bell: from 1 to 0.
@@ -567,10 +455,6 @@ fn listen(view: &Entity<TerminalView>, hitbox: Hitbox, window: &mut Window) {
 fn again(window: &Window, cx: &Context<TerminalView>) {
     let view = cx.entity_id();
     window.on_next_frame(move |_, cx| cx.notify(view));
-}
-
-fn in_order((a, b): (Place, Place)) -> (Place, Place) {
-    if a <= b { (a, b) } else { (b, a) }
 }
 
 impl Render for TerminalView {
@@ -697,7 +581,7 @@ impl EntityInputHandler for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{strength, whole_lines};
+    use super::strength;
     use std::time::Duration;
 
     #[test]
@@ -707,18 +591,5 @@ mod tests {
         assert_eq!((after(0), after(110)), (1., 1.));
         assert!((0.1..0.9).contains(&after(325)));
         assert_eq!((after(450), after(100_000)), (0., 0.));
-    }
-
-    #[test]
-    fn a_slow_finger_moves_as_far_as_a_quick_one() {
-        let mut rest = 0.;
-        let sent: isize = (0..190).map(|_| whole_lines(&mut rest, 2. / 19.)).sum();
-        assert!((19..=20).contains(&sent), "{sent}");
-        assert_eq!(whole_lines(&mut 0., 3.), 3);
-
-        // it turns back at once, and not first through what was left
-        let mut rest = 0.9;
-        assert_eq!(whole_lines(&mut rest, -1.), -1);
-        assert_eq!(whole_lines(&mut 0., -1e9), -50);
     }
 }

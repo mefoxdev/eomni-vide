@@ -9,6 +9,7 @@ use rustix::termios::{
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,6 +20,8 @@ pub struct Pty {
     master: File,
     child: Arc<Mutex<Child>>,
     pid: Pid,
+    /// The number of the device the program has.
+    number: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -50,13 +53,14 @@ impl Pty {
         let mut modes = tcgetattr(&slave)?;
         modes.input_modes |= InputModes::IUTF8;
         tcsetattr(&slave, OptionalActions::Now, &modes)?;
+        let number = File::from(slave.try_clone()?).metadata()?.rdev();
         command
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)
             .stderr(slave)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
-            .env("TERM_PROGRAM", "omni")
+            .env("TERM_PROGRAM", "omniterm")
             .env_remove("COLUMNS")
             .env_remove("LINES");
         // SAFETY: between fork and exec only two system calls are made, and
@@ -72,6 +76,7 @@ impl Pty {
         let child = command.spawn()?;
         Ok(Pty {
             master: master.into(),
+            number,
             pid: Pid::from_child(&child),
             child: Arc::new(Mutex::new(child)),
         })
@@ -100,6 +105,10 @@ impl Pty {
     pub fn foreground(&self) -> Option<i32> {
         let group = tcgetpgrp(&self.master).ok()?;
         (group != self.pid).then(|| group.as_raw_nonzero().get())
+    }
+
+    pub fn number(&self) -> u64 {
+        self.number
     }
 
     /// Asks the program to leave, and makes it if it does not.
@@ -147,6 +156,16 @@ fn signal(process: &Mutex<Child>, pid: Pid, what: Signal) -> bool {
     let mut process = lock(process);
     let runs = matches!(process.try_wait(), Ok(None));
     runs && rustix::process::kill_process_group(pid, what).is_ok()
+}
+
+/// The number of the terminal a process belongs to; None: it has none.
+pub fn terminal_of(process: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
+    // the name in brackets can have anything in it, brackets too
+    let (_, rest) = stat.rsplit_once(')')?;
+    // state, parent, group, session, terminal
+    let number = rest.split_whitespace().nth(4)?.parse::<i32>().ok()?;
+    (number != 0).then_some(u64::from(number as u32))
 }
 
 fn winsize(size: Size) -> Winsize {
@@ -281,6 +300,17 @@ mod tests {
         assert!(out.starts_with("33 91\r\n/dev/pts/"), "{out:?}");
         assert!(out.ends_with("xterm-256color\r\n"), "{out:?}");
         assert_eq!(lock(&pty.child).wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    fn a_process_is_found_in_its_terminal() {
+        let pty = shell("echo ready; exec sleep 5");
+        let mut reader = pty.reader().unwrap();
+        until_ready(&mut reader);
+        let pid = pty.pid.as_raw_nonzero().get();
+        assert_eq!(terminal_of(pid), Some(pty.number()));
+        assert_eq!(terminal_of(1), None);
+        assert_eq!(terminal_of(i32::MAX), None);
     }
 
     #[test]

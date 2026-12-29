@@ -1,4 +1,5 @@
-//! The order of the tabs and which of them is shown.
+//! The order of tabs and which of them is shown, for omniterm and for omni.
+//! What is in a tab is not its business.
 
 /// Tabs in a row. Those at the beginning can be pinned: they are neither
 /// moved nor closed.
@@ -19,6 +20,10 @@ impl<T> Strip<T> {
 
     pub fn len(&self) -> usize {
         self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
     }
 
     /// Only the pinned tabs stay.

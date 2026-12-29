@@ -5,7 +5,7 @@ use crate::outbox::{Item, Outbox};
 use crate::pty::{self, Pty};
 use omni_proto::{Open, Opener, SessionInfo, Size, Theme};
 use omni_term::style::Rgb;
-use omni_term::terminal::{self, Colors, Terminal};
+use omni_term::terminal::{self, Colors, Event, Terminal};
 use parking_lot::Mutex;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 pub struct Session {
     pub number: u64,
     by: Opener,
+    app: String,
     program: String,
     /// It is not just the shell of the person.
     is_own: bool,
@@ -42,11 +43,13 @@ const PENDING_READS: usize = 4;
 const PATIENCE: Duration = Duration::from_millis(100);
 
 impl Session {
-    /// `ended` is called once, after the last output.
+    /// `renamed` is called when the program has given itself another title,
+    /// and `ended` once, after the last output.
     pub fn open(
         number: u64,
         by: Opener,
         open: Open,
+        renamed: impl Fn() + Send + 'static,
         ended: impl FnOnce(&Session) + Send + 'static,
     ) -> io::Result<Arc<Session>> {
         let words = open.program.clone().filter(|words| !words.is_empty());
@@ -73,6 +76,7 @@ impl Session {
         let session = Arc::new(Session {
             number,
             by,
+            app: open.app,
             program: Path::new(&words[0])
                 .file_name()
                 .map_or(String::new(), |name| name.to_string_lossy().into_owned()),
@@ -110,7 +114,9 @@ impl Session {
         let this = session.clone();
         thread::spawn(move || {
             for piece in pieces {
-                this.output(&piece);
+                if this.output(&piece) {
+                    renamed();
+                }
             }
             let mut windows = this.windows.lock();
             windows.ended = true;
@@ -121,7 +127,8 @@ impl Session {
         Ok(session)
     }
 
-    fn output(&self, bytes: &[u8]) {
+    /// True: there is another title.
+    fn output(&self, bytes: &[u8]) -> bool {
         let windows = self.windows.lock().all.clone();
         let until = Instant::now() + PATIENCE;
         for window in &windows {
@@ -134,11 +141,12 @@ impl Session {
         }
         let reply = terminal.take_replies();
         // what is to be seen or copied is the business of the windows
-        terminal.take_events();
+        let renamed = terminal.take_events().contains(&Event::Title);
         drop(terminal);
         if !reply.is_empty() {
             self.type_in(reply);
         }
+        renamed
     }
 
     pub fn type_in(&self, bytes: Vec<u8>) {
@@ -187,7 +195,18 @@ impl Session {
         self.pty.hang_up();
     }
 
-    pub fn info(&self) -> SessionInfo {
+    #[cfg(test)]
+    pub fn terminal_number(&self) -> u64 {
+        self.pty.number()
+    }
+
+    /// Whether this is the terminal with that number.
+    pub fn is_terminal(&self, number: Option<u64>) -> bool {
+        number == Some(self.pty.number())
+    }
+
+    /// `client`: the terminal of the one who asks.
+    pub fn info(&self, client: Option<u64>) -> SessionInfo {
         let shell_runs = || {
             let process = self.pty.foreground()?;
             let name = std::fs::read_to_string(format!("/proc/{process}/comm"));
@@ -196,6 +215,9 @@ impl Session {
         SessionInfo {
             session: self.number,
             by: self.by,
+            app: self.app.clone(),
+            is_here: self.is_terminal(client),
+            title: self.terminal.lock().title().to_owned(),
             windows: self.windows.lock().all.len(),
             program: self.program.clone(),
             running: if self.is_own {

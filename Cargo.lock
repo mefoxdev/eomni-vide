@@ -3396,23 +3396,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "omni-app"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "gpui",
- "gpui_platform",
- "image",
- "omni-daemon",
- "omni-proto",
- "omni-term",
- "raw-window-handle",
- "unicode-width",
- "wayland-client",
- "xkbcommon",
-]
-
-[[package]]
 name = "omni-daemon"
 version = "0.1.0"
 dependencies = [
@@ -3440,6 +3423,25 @@ dependencies = [
  "serde",
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "omniterm"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "omni-daemon",
+ "omni-proto",
+ "omni-term",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "unicode-width",
+ "wayland-client",
+ "xkbcommon",
 ]
 
 [[package]]

@@ -5,6 +5,7 @@
 //! and never believes a message about it.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Risk {
@@ -35,16 +36,32 @@ pub enum Action {
         theme: Theme,
         /// What the client sends in the stream is typed in the terminal.
         input: bool,
+        /// The client draws in a terminal itself. If it runs in this very
+        /// session, or in one that shows it, there would be no end to it.
+        nested: bool,
     },
     #[serde(rename = "session.resize")]
     SessionResize { session: u64, size: Size },
     /// Ends the session and what runs in it.
     #[serde(rename = "session.close")]
     SessionClose { session: u64 },
+    /// From now on the client is told when the list of sessions has changed.
+    #[serde(rename = "session.watch")]
+    SessionWatch,
+    /// Keeps the order of the tabs of a window. What a tab is, a terminal or
+    /// something else, is the business of the app: the daemon only keeps it.
+    #[serde(rename = "layout.save")]
+    LayoutSave { app: String, layout: Value },
+    /// Gives `layouts`: those of the windows of this app that have gone. They
+    /// are given once.
+    #[serde(rename = "layout.take")]
+    LayoutTake { app: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
+    /// The app that opens it: each finds its own sessions again.
+    pub app: String,
     pub size: Size,
     /// How many lines to keep above the screen.
     pub history: u32,
@@ -90,8 +107,13 @@ pub enum Opener {
 pub struct SessionInfo {
     pub session: u64,
     pub by: Opener,
+    pub app: String,
     /// How many windows show it now.
     pub windows: usize,
+    /// The client that asks runs in this session.
+    pub is_here: bool,
+    /// What the program calls itself.
+    pub title: String,
     /// The program it was opened with.
     pub program: String,
     /// What would be lost with the session. None: a shell that waits.
@@ -114,6 +136,8 @@ impl Action {
             Action::SessionResize { .. } => Risk::Change,
             // what runs in it is lost
             Action::SessionClose { .. } => Risk::Danger,
+            Action::SessionWatch => Risk::Look,
+            Action::LayoutSave { .. } | Action::LayoutTake { .. } => Risk::Change,
         }
     }
 }
@@ -132,6 +156,7 @@ mod tests {
             cursor: 3,
         };
         let action = Action::SessionOpen(Open {
+            app: "omni".into(),
             size: Size {
                 columns: 80,
                 rows: 24,
@@ -146,6 +171,7 @@ mod tests {
         });
         let value = json!({
             "name": "session.open",
+            "app": "omni",
             "size": {"columns": 80, "rows": 24, "cell_width": 9, "cell_height": 18},
             "history": 10_000,
             "theme": {

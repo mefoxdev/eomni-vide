@@ -1,6 +1,6 @@
 //! The daemon and a window, talking through a real socket.
 
-use crate::client::{Link, Session};
+use crate::client::{Link, Session, wait as finish};
 use crate::server::{Daemon, receive, send};
 use omni_proto::{Action, Message, Open, Size, Theme, VERSION};
 use serde_json::json;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+const NO_LAYOUTS: [serde_json::Value; 0] = [];
 const SIZE: Size = Size {
     columns: 60,
     rows: 12,
@@ -38,6 +39,7 @@ fn link(daemon: &Arc<Daemon>) -> Arc<Link> {
 
 fn start(link: &Link, script: &str) -> u64 {
     let open = Open {
+        app: "test".into(),
         size: SIZE,
         history: 1000,
         theme: theme(),
@@ -45,22 +47,7 @@ fn start(link: &Link, script: &str) -> u64 {
         environment: None,
         directory: Some("/".into()),
     };
-    async_io(link.start(open)).unwrap()
-}
-
-/// Runs a future to its end.
-fn async_io<T>(future: impl Future<Output = T>) -> T {
-    use std::task::{Context, Poll, Waker};
-    let mut future = std::pin::pin!(future);
-    loop {
-        match future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready(done) => return done,
-            Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
-        }
-    }
+    finish(link.start(open)).unwrap().unwrap().session
 }
 
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
@@ -103,7 +90,7 @@ fn a_session_outlives_its_window() {
         &first,
         "seq 1 50; read x; echo got $x; read y; echo then $y",
     );
-    let window = Session::attach(&first, number, theme());
+    let window = Session::attach(&first, number, theme(), false);
     wait_for(&window, "50\n");
     window.write(b"one\r");
     wait_for(&window, "got one");
@@ -113,9 +100,9 @@ fn a_session_outlives_its_window() {
     assert!(first.is_over());
     let second = link(&daemon);
     wait("the first window to be forgotten", || {
-        async_io(second.sessions()).unwrap()[0].windows == 0
+        finish(second.sessions()).unwrap()[0].windows == 0
     });
-    let window = Session::attach(&second, number, theme());
+    let window = Session::attach(&second, number, theme(), false);
     wait_for(&window, "got one");
     // with the history that was above the screen
     assert!(text(&window).starts_with("1\n2\n3\n"), "{}", text(&window));
@@ -123,7 +110,7 @@ fn a_session_outlives_its_window() {
     wait_for(&window, "then two");
     // the program has ended, and the window hears of it
     wait("the end", || window.changed.is_closed());
-    assert_eq!(async_io(second.sessions()).unwrap(), []);
+    assert_eq!(finish(second.sessions()).unwrap(), []);
     assert!(!second.is_over());
 }
 
@@ -136,7 +123,7 @@ fn two_windows_and_the_daemon_see_the_same() {
         &link,
         "seq -f '\u{1b}[3%gm слово %g' 1 200000; printf '\u{1b}[?1000h\u{1b}]0;name\\7end'; read x",
     );
-    let windows = [(); 2].map(|()| Session::attach(&link, number, theme()));
+    let windows = [(); 2].map(|()| Session::attach(&link, number, theme(), false));
     for columns in [40, 90, 33, 70] {
         std::thread::sleep(Duration::from_millis(5));
         windows[0].resize(Size { columns, ..SIZE });
@@ -157,8 +144,8 @@ fn a_frozen_window_does_not_stop_the_program() {
     let link = link(&daemon);
     let number = start(&link, "read x; seq 1 1500000; echo end; read x");
     let (frozen, other) = (
-        Session::attach(&link, number, theme()),
-        Session::attach(&link, number, theme()),
+        Session::attach(&link, number, theme(), false),
+        Session::attach(&link, number, theme(), false),
     );
     other.write(b"\r");
     wait_for(&other, "100\n");
@@ -178,7 +165,7 @@ fn a_question_is_answered_once() {
         "read x; stty raw -echo; printf '\\033[c\\033]11;?\\033\\\\'; sleep 0.3; \
          dd bs=1000 count=1 2>/dev/null | od -An -c",
     );
-    let windows = [(); 2].map(|()| Session::attach(&link, number, theme()));
+    let windows = [(); 2].map(|()| Session::attach(&link, number, theme(), false));
     windows[0].write(b"\r");
     wait("the end", || windows[1].changed.is_closed());
     let answer = text(&windows[1]);
@@ -205,6 +192,7 @@ fn who_may_only_look_cannot_type() {
         stream: 1,
         theme: theme(),
         input: false,
+        nested: false,
     };
     send(&mut to, &Message::request(1, &attach).unwrap()).unwrap();
     omni_proto::frame::write(&mut to, 1, omni_proto::Kind::Data, b"evil\r").unwrap();
@@ -224,9 +212,9 @@ fn closing_ends_what_runs_and_the_last_one_out_is_noticed() {
     });
     let link = link(&daemon);
     let number = start(&link, "echo ready; exec sleep 100");
-    let window = Session::attach(&link, number, theme());
+    let window = Session::attach(&link, number, theme(), false);
     wait_for(&window, "ready");
-    let info = async_io(link.sessions()).unwrap().remove(0);
+    let info = finish(link.sessions()).unwrap().remove(0);
     assert_eq!((info.session, info.windows), (number, 1));
     assert_eq!(info.running.as_deref(), Some("sh"));
     window.close();
@@ -286,7 +274,7 @@ fn a_wrong_word_does_not_end_the_connection_and_a_wrong_version_does() {
     assert_eq!(refused.kind(), ErrorKind::InvalidData);
     let gone = link(&daemon);
     let number = gone.ask(&Action::SessionClose { session: 77 });
-    assert!(async_io(number.recv()).unwrap().is_err());
+    assert!(finish(number.recv()).unwrap().is_err());
 }
 
 /// The layout of a snapshot follows from the fields of the terminal, and the
@@ -304,5 +292,109 @@ fn a_new_layout_of_the_snapshot_needs_a_new_version() {
     let sum = bytes
         .iter()
         .fold(0u32, |sum, &b| sum.wrapping_mul(31).wrapping_add(b.into()));
-    assert_eq!((VERSION, bytes.len(), sum), (2, 1871, 3484708173));
+    assert_eq!((VERSION, bytes.len(), sum), (3, 1871, 3484708173));
+}
+
+#[test]
+fn the_order_of_tabs_waits_for_the_next_window() {
+    let daemon = daemon();
+    let link_of = || link(&daemon);
+    let keeper = link_of();
+    // a tab need not be a terminal
+    let mine = json!({"tabs": [{"kind": "editor", "path": "/etc/hosts"}], "shown": 0});
+    for app in ["omni", "omniterm"] {
+        let window = link_of();
+        window.save_layout(app, json!("an old one"));
+        window.save_layout(
+            app,
+            if app == "omni" {
+                mine.clone()
+            } else {
+                json!(7)
+            },
+        );
+        // the answer to this shows that the ones before have arrived
+        finish(window.sessions()).unwrap();
+        assert_eq!(finish(keeper.take_layouts(app)).unwrap(), NO_LAYOUTS);
+    }
+    let mut found = vec![];
+    wait("the window to be gone", || {
+        found.extend(finish(keeper.take_layouts("omni")).unwrap());
+        !found.is_empty()
+    });
+    assert_eq!(found, [mine]);
+    assert_eq!(finish(keeper.take_layouts("omni")).unwrap(), NO_LAYOUTS);
+    wait("the other app", || {
+        finish(keeper.take_layouts("omniterm")).unwrap() == [json!(7)]
+    });
+}
+
+#[test]
+fn who_watches_hears_of_every_change() {
+    let daemon = daemon();
+    let link = link(&daemon);
+    let changed = link.watch();
+    let heard = |what: &str| wait(what, || changed.try_recv().is_ok());
+    let number = start(&link, "read x; printf '\\033]0;new name\\007'; read x");
+    heard("a new session");
+    let window = Session::attach(&link, number, theme(), false);
+    wait("one window", || {
+        finish(link.sessions()).unwrap()[0].windows == 1
+    });
+    window.write(b"\r");
+    wait("the title", || {
+        _ = changed.try_recv();
+        finish(link.sessions()).unwrap()[0].title == "new name"
+    });
+    while changed.try_recv().is_ok() {}
+    window.write(b"\r");
+    heard("the end");
+    wait("no sessions", || {
+        finish(link.sessions()).unwrap().is_empty()
+    });
+}
+
+#[test]
+fn a_session_never_shows_itself() {
+    let daemon = daemon();
+    let outside = link(&daemon);
+    let numbers = [(); 3].map(|()| start(&outside, "exec sleep 20"));
+    // a client that runs in the session of this number
+    let inside = |number| {
+        let (here, there) = UnixStream::pair().unwrap();
+        let terminal = daemon.session(number).unwrap().terminal_number();
+        daemon.serve_from(there, Some(terminal));
+        Link::new(here).unwrap()
+    };
+    let [a, b, c] = numbers;
+    let (in_a, in_b, in_c) = (inside(a), inside(b), inside(c));
+    let shows = |link: &Arc<Link>, number, nested| {
+        let window = Session::attach(link, number, theme(), nested);
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(400) {
+            if window.changed.is_closed() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Some(window)
+    };
+    assert!(shows(&in_a, a, true).is_none(), "itself");
+    let _first = shows(&in_a, b, true).expect("another one");
+    let _second = shows(&in_b, c, true).expect("one more");
+    assert!(shows(&in_c, a, true).is_none(), "itself through two others");
+    // a window with a screen of its own can show anything
+    assert!(shows(&in_c, a, false).is_some());
+    let here = finish(in_b.sessions()).unwrap();
+    let here: Vec<_> = here.iter().filter(|s| s.is_here).collect();
+    assert_eq!((here.len(), here[0].session), (1, b));
+    for number in numbers {
+        finish(
+            outside
+                .ask(&Action::SessionClose { session: number })
+                .recv(),
+        )
+        .unwrap()
+        .unwrap();
+    }
 }

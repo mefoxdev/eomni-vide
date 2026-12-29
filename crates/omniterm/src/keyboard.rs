@@ -65,7 +65,7 @@ impl Keyboard {
     pub fn new(window: &Window) -> Keyboard {
         let listener = Listener::new(window);
         if listener.is_none() {
-            eprintln!("omni: no direct access to the keyboard, some keys will be alike");
+            eprintln!("omniterm: no direct access to the keyboard, some keys will be alike");
         }
         Keyboard {
             listener,
@@ -243,7 +243,7 @@ impl Listener {
             read = self.queue.roundtrip(&mut self.inbox);
         }
         if let Err(e) = read {
-            eprintln!("omni: the keyboard is not heard: {e}");
+            eprintln!("omniterm: the keyboard is not heard: {e}");
         }
         self.inbox.settle();
     }
@@ -354,7 +354,7 @@ impl Dispatch<WlKeyboard, ()> for Inbox {
                 let text = String::from_utf8_lossy(text).into_owned();
                 inbox.layout = read.ok().and_then(|()| Layout::new(text));
                 if inbox.layout.is_none() {
-                    eprintln!("omni: the layout of the keyboard cannot be read");
+                    eprintln!("omniterm: the layout of the keyboard cannot be read");
                 }
             }
             wl_keyboard::Event::Enter { .. } | wl_keyboard::Event::Leave { .. } => {

@@ -13,12 +13,15 @@ use std::fs::File;
 use std::io::{self, BufReader, ErrorKind};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::pin::pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::thread;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 /// Bytes of output that may be on their way to one terminal. More would make
@@ -59,6 +62,57 @@ pub fn reach<T>(
     }
 }
 
+/// Connects to the daemon of this user. The program that asks is the daemon
+/// too when it is started with `--daemon` (see [`crate::server::main`]), so one
+/// that is started here is always of the same build.
+pub fn join() -> io::Result<Arc<Link>> {
+    let mut daemon = Command::new(std::env::current_exe()?);
+    daemon.arg0("omnid").arg("--daemon");
+    Link::open(&place::directory()?, daemon)
+}
+
+/// A session on this machine as one would start it by hand: with the variables
+/// and the directory of the one who asks. `program`: instead of the shell.
+pub fn request(
+    app: &str,
+    size: Size,
+    history: u32,
+    theme: Theme,
+    program: Option<Vec<String>>,
+) -> Open {
+    // what is not UTF-8 cannot go through JSON
+    let variables = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
+    let directory = std::env::current_dir().ok();
+    Open {
+        app: app.into(),
+        size,
+        history,
+        theme,
+        program,
+        environment: Some(variables.collect()),
+        directory: directory.and_then(|d| Some(d.to_str()?.to_owned())),
+    }
+}
+
+/// Runs a future to its end on this thread.
+pub fn wait<T>(future: impl Future<Output = T>) -> T {
+    struct Unpark(Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(thread::current())));
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(done) => return done,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
 /// A connection to the daemon.
 pub struct Link {
     to: Mutex<UnixStream>,
@@ -72,6 +126,8 @@ type Answer = Result<Value, String>;
 /// Whom to give what comes. Nobody waits any more after the end.
 #[derive(Default)]
 struct Waiting {
+    /// Hears that the list of sessions has changed.
+    watcher: Option<async_channel::Sender<()>>,
     answers: HashMap<u64, async_channel::Sender<Answer>>,
     streams: HashMap<u32, mpsc::Sender<Frame>>,
     is_over: bool,
@@ -140,6 +196,12 @@ impl Link {
         let (id, answer) = match Message::from_frame(&frame)? {
             Message::Done { id, result } => (id, Ok(result)),
             Message::Failed { id, error } => (id, Err(error)),
+            Message::Changed => {
+                if let Some(watcher) = &waiting.watcher {
+                    _ = watcher.try_send(());
+                }
+                return Ok(());
+            }
             _ => return Err(invalid("the daemon may only answer")),
         };
         if let Some(asked) = waiting.answers.remove(&id) {
@@ -179,11 +241,33 @@ impl Link {
         serde_json::from_value(answer["sessions"].take()).map_err(|e| e.to_string())
     }
 
-    /// Starts a program in a new session: its number.
-    pub async fn start(&self, open: Open) -> Result<u64, String> {
+    /// Has a word whenever the list of sessions has changed.
+    pub fn watch(&self) -> async_channel::Receiver<()> {
+        let (tell, changed) = async_channel::bounded(1);
+        self.waiting.lock().watcher = Some(tell);
+        self.ask(&Action::SessionWatch);
+        changed
+    }
+
+    /// Keeps the order of the tabs for the next window of the app.
+    pub fn save_layout(&self, app: &str, layout: Value) {
+        let app = app.to_owned();
+        self.ask(&Action::LayoutSave { app, layout });
+    }
+
+    /// What the windows of the app that have gone had saved.
+    pub async fn take_layouts(&self, app: &str) -> Result<Vec<Value>, String> {
+        let app = app.to_owned();
+        let mut answer = said(self.ask(&Action::LayoutTake { app }).recv().await)?;
+        serde_json::from_value(answer["layouts"].take()).map_err(|e| e.to_string())
+    }
+
+    /// Starts a program in a new session. None: it has ended already.
+    pub async fn start(&self, open: Open) -> Result<Option<SessionInfo>, String> {
         let answer = said(self.ask(&Action::SessionOpen(open)).recv().await)?;
         let number = answer["session"].as_u64();
-        number.ok_or_else(|| "the daemon gave no number".into())
+        let known = self.sessions().await?;
+        Ok(known.into_iter().find(|info| Some(info.session) == number))
     }
 
     fn write(&self, stream: u32, kind: Kind, payload: &[u8]) {
@@ -227,7 +311,8 @@ const PENDING_EVENTS: usize = 256;
 const PART: usize = 8 << 10;
 
 impl Session {
-    pub fn attach(link: &Arc<Link>, number: u64, theme: Theme) -> Session {
+    /// `nested`: it will be drawn in the terminal this program runs in.
+    pub fn attach(link: &Arc<Link>, number: u64, theme: Theme, nested: bool) -> Session {
         // nobody sees it: a snapshot takes its place
         let size = Size {
             columns: 80,
@@ -265,6 +350,7 @@ impl Session {
             stream,
             theme,
             input: true,
+            nested,
         });
         let asked = Arc::downgrade(link);
         thread::spawn(move || {
@@ -369,7 +455,7 @@ impl Copy {
     fn keep(mut self, frames: mpsc::Receiver<Frame>) {
         for frame in frames {
             if let Err(e) = self.take(frame) {
-                eprintln!("omni: a session cannot be shown: {e}");
+                eprintln!("omni client: a session cannot be shown: {e}");
                 return;
             }
         }

@@ -7,5 +7,6 @@ pub mod place;
 mod pty;
 pub mod server;
 mod session;
+pub mod strip;
 #[cfg(test)]
 mod tests;
