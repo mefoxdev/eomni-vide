@@ -165,6 +165,47 @@ pub fn bar(buffer: &mut Buffer, area: Rect, items: &[Item], active: usize) -> Ve
     places
 }
 
+// ---- lines ----
+
+/// A thin line between two parts of the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub area: Rect,
+    pub is_upright: bool,
+}
+
+/// Draws lines and joins them where they meet. `style` is asked for each cell.
+pub fn lines(buffer: &mut Buffer, lines: &[Line], style: impl Fn(Position) -> Style) {
+    let is_line = |x: Option<u16>, y: Option<u16>, is_upright: bool| {
+        let place = x.zip(y).map(|(x, y)| Position::new(x, y));
+        let has = |line: &Line, place| line.is_upright == is_upright && line.area.contains(place);
+        place.is_some_and(|place| lines.iter().any(|line| has(line, place)))
+    };
+    for line in lines {
+        for place in line.area.intersection(buffer.area).positions() {
+            let Position { x, y } = place;
+            // what another line that ends here adds to this one
+            let sides = if line.is_upright {
+                let left = is_line(x.checked_sub(1), Some(y), false);
+                (left, is_line(x.checked_add(1), Some(y), false))
+            } else {
+                let up = is_line(Some(x), y.checked_sub(1), true);
+                (up, is_line(Some(x), y.checked_add(1), true))
+            };
+            let symbol = match (line.is_upright, sides) {
+                (_, (true, true)) => "┼",
+                (true, (false, false)) => "│",
+                (true, (true, false)) => "┤",
+                (true, (false, true)) => "├",
+                (false, (false, false)) => "─",
+                (false, (true, false)) => "┴",
+                (false, (false, true)) => "┬",
+            };
+            buffer.set_string(x, y, symbol, style(place));
+        }
+    }
+}
+
 // ---- lists and questions ----
 
 /// The first line of a list to be seen, so that the chosen one is.
@@ -344,6 +385,28 @@ mod tests {
                 bar(&mut buffer, area, &items, active);
             }
         }
+    }
+
+    #[test]
+    fn lines_are_joined_where_they_meet() {
+        let line = |x, y, width, height, is_upright| Line {
+            area: Rect::new(x, y, width, height),
+            is_upright,
+        };
+        // the second is a line one cell long, and still goes down
+        let all = [
+            line(3, 0, 1, 5, true),
+            line(5, 0, 1, 1, true),
+            line(4, 1, 4, 1, false),
+            line(0, 3, 3, 1, false),
+            line(4, 3, 4, 1, false),
+            line(6, 2, 1, 1, true),
+            line(6, 4, 1, 9, true),
+        ];
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 5));
+        lines(&mut buffer, &all, |_| PLAIN);
+        let wanted = ["   │ │  ", "   ├─┴┬─", "   │  │ ", "───┼──┼─", "   │  │ "];
+        assert_eq!(buffer, Buffer::with_lines(wanted));
     }
 
     #[test]

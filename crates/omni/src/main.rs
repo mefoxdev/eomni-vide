@@ -4,21 +4,23 @@
 
 mod desk;
 mod page;
+mod panes;
 mod settings;
+mod term;
 mod view;
 
-use desk::{Desk, Out, Signal};
+use desk::{Around, Desk, Out, Signal};
 use omni_daemon::client;
-use omni_proto::{Size, Theme};
+use omni_proto::Theme;
 use omni_term::style::Rgb;
-use omni_tui::Rect;
 use omni_tui::features::Features;
 use omni_tui::input::Event;
 use omni_tui::screen::Screen;
 use omni_tui::tty::{self, Tty};
-use page::Page;
+use omni_tui::{Position, Rect};
 use settings::Settings;
 use std::error::Error;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -27,6 +29,8 @@ use view::Places;
 const USAGE: &str = "usage: omni [options]
   -c, --compatibility  use only what any terminal knows
   --version
+       omni term [options]
+  open terminals beside this one, inside omni; see omni term --help
 
 omni asks the terminal what it can do. In another one than omniterm it turns
 to compatibility by itself. Sessions live on when omni is closed.";
@@ -35,9 +39,19 @@ to compatibility by itself. Sessions live on when omni is closed.";
 const FRAME: Duration = Duration::from_millis(16);
 
 fn main() -> ExitCode {
+    let mut args = std::env::args();
+    let name = args.next().unwrap_or_default();
+    // the link in the shells of omni
+    if Path::new(&name)
+        .file_name()
+        .is_some_and(|n| n == term::NAME)
+    {
+        return term::main(args);
+    }
     let mut is_plain = false;
-    for arg in std::env::args().skip(1) {
+    while let Some(arg) = args.next() {
         match arg.as_str() {
+            term::NAME => return term::main(args),
             // see `omni_daemon::client::join`
             "--daemon" => return omni_daemon::server::main(),
             "-c" | "--compatibility" => is_plain = true,
@@ -91,8 +105,20 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
     let (tell, signals) = mpsc::channel();
     let mut size = tty.size()?;
     let theme = theme(&features);
-    let settings = Settings::load();
-    let mut desk = Desk::new(link, theme, page_size(size), settings, notice, tell.clone())?;
+    let around = Around {
+        theme,
+        area: page_area(size),
+        cell: (size.cell_width, size.cell_height),
+    };
+    let (settings, wrong) = Settings::load();
+    let tools = term::install();
+    let trouble = tools
+        .as_ref()
+        .err()
+        .map(|e| format!("Команды term в оболочках не будет: {e}. Меню работает."));
+    let mut desk = Desk::new(link, around, settings, tools.ok(), tell.clone())?;
+    let said = notice.into_iter().chain(wrong).chain(trouble);
+    said.for_each(|text| desk.say(&text));
     let mut screen = Screen::new(size.columns, size.rows, features.clone());
     tty.enter(&features)?;
     tty.listen(move |event| tell.send(Signal::Input(event)).is_ok())?;
@@ -109,26 +135,24 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
         let mut next = desk.tick();
         let mut soon = |then: Option<Instant>| next = next.into_iter().chain(then).min();
         if is_old {
-            let held = desk.active_terminal().and_then(|page| page.is_held());
+            let held = desk.is_held();
             let then = drawn
                 .map(|at| at + FRAME)
                 .filter(|then| Instant::now() < *then);
             if held.or(then).is_some() {
                 soon(held.or(then));
             } else {
-                desk.resize(page_size(size));
+                desk.resize(page_area(size), (size.cell_width, size.cell_height));
                 let bytes = screen.draw(|buffer| view::draw(&mut desk, mode, buffer, &mut places));
                 tty.write(&bytes)?;
                 drawn = Some(Instant::now());
-                let turns = desk.active_terminal().and_then(|page| page.turns());
-                is_old = turns.is_some();
-                soon(turns);
+                let unfinished = desk.is_unfinished();
+                is_old = unfinished.is_some();
+                soon(unfinished);
             }
         }
-        // a program in a tab may want to hear of every movement
-        let wants = desk
-            .active_terminal()
-            .is_some_and(|page| page.follows_mouse());
+        // a program in a pane may want to hear of every movement
+        let wants = desk.visible().any(|(_, page)| page.follows_mouse());
         if wants != follows {
             follows = wants;
             tty.write(if wants {
@@ -138,7 +162,7 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
             })?;
         }
         let now = desk.active().map_or("omni".into(), |page| match page {
-            Page::Terminal(_) => format!("{} — omni", page.title()),
+            page if page.is_terminal() => format!("{} — omni", page.title()),
             _ => "omni".into(),
         });
         if now != title {
@@ -176,6 +200,10 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
                     desk.listed();
                     is_old = true;
                 }
+                Signal::Wish(session, arrangement) => {
+                    desk.wished(session, arrangement);
+                    is_old = true;
+                }
             }
             for out in desk.take_out() {
                 match out {
@@ -199,21 +227,15 @@ fn hear(desk: &mut Desk, event: Event, places: &Places) {
         Event::Paste(text) => desk.paste(&text),
         Event::Focus(has) => desk.focused(has),
         Event::Mouse { action, x, y, held } => {
-            let (target, at) = places.at(x, y);
-            desk.mouse(action, target, at, held);
+            let at = Position::new(x, y);
+            desk.mouse(action, places.at(at), at, held);
         }
         Event::Answer(_) | Event::Resize | Event::Leave => {}
     }
 }
 
-fn page_size(size: tty::Size) -> Size {
-    let area = view::page_area(Rect::new(0, 0, size.columns, size.rows));
-    Size {
-        columns: area.width.max(2),
-        rows: area.height.max(1),
-        cell_width: size.cell_width,
-        cell_height: size.cell_height,
-    }
+fn page_area(size: tty::Size) -> Rect {
+    view::page_area(Rect::new(0, 0, size.columns, size.rows))
 }
 
 /// The colours of this terminal, for programs in it that ask.

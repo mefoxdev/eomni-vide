@@ -1,4 +1,4 @@
-//! What can be in a tab. The bar of tabs, their order and the menu know
+//! What can be in a pane. The tabs, their order, the panes and the menu know
 //! nothing of it: a new kind is one more variant here.
 
 use omni_daemon::client::{Link, Session};
@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// What the agent is called. It is written here and nowhere else.
+pub const AGENT: &str = "Videops";
+
 pub enum Page {
     /// The place of the agent. It can be left out.
-    Videops,
+    Agent,
     Sessions,
     Terminal(Box<TerminalPage>),
 }
@@ -23,23 +26,31 @@ pub enum Page {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Saved {
-    Videops,
+    /// It was saved by the name it had once.
+    #[serde(alias = "videops")]
+    Agent,
     Sessions,
-    Terminal { session: u64 },
+    Terminal {
+        session: u64,
+    },
 }
 
 impl Page {
     pub fn title(&self) -> String {
         match self {
-            Page::Videops => "Videops".into(),
+            Page::Agent => AGENT.into(),
             Page::Sessions => "Сессии".into(),
             Page::Terminal(page) => page.title(),
         }
     }
 
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Page::Terminal(_))
+    }
+
     pub fn saved(&self) -> Saved {
         match self {
-            Page::Videops => Saved::Videops,
+            Page::Agent => Saved::Agent,
             Page::Sessions => Saved::Sessions,
             Page::Terminal(page) => Saved::Terminal {
                 session: page.number,
@@ -56,7 +67,7 @@ pub struct TerminalPage {
     viewer: Viewer,
     /// Keys the program has been told of and that are still down.
     pressed: Vec<Key>,
-    /// It has called while another tab was shown.
+    /// It has called while its tab was not shown.
     pub calls: bool,
     /// The size the daemon was asked for.
     wanted: Option<Size>,
@@ -66,7 +77,7 @@ pub struct TerminalPage {
     held: Option<Instant>,
 }
 
-/// What the tab has to do for its terminal.
+/// What is to be done for the terminal.
 #[derive(Debug, PartialEq, Eq)]
 pub enum News {
     Bell,
@@ -98,7 +109,7 @@ impl TerminalPage {
         &self.session
     }
 
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
         let terminal = self.session.terminal.lock();
         match terminal.title().trim() {
             "" => self.program.clone(),
@@ -191,19 +202,21 @@ impl TerminalPage {
         self.viewer.typed();
     }
 
-    /// The tab is shown and omni has the focus, or not any more.
+    /// A person works in this tab: that decides how large the terminal is,
+    /// whoever else shows it.
+    pub fn claim(&mut self) {
+        self.calls = false;
+        self.wanted = None;
+    }
+
+    /// The pane has the keys now, or not any more.
     pub fn focus(&mut self, has: bool) {
         self.pressed.clear();
-        if has {
-            self.calls = false;
-            // whoever works here decides how large it is
-            self.wanted = None;
-        }
         let modes = self.session.terminal.lock().modes();
         self.session.write(&mouse::focus(has, modes));
     }
 
-    /// Whether what the mouse does belongs here wherever it is.
+    /// Whether what the mouse does belongs here, wherever it is.
     pub fn holds_mouse(&self) -> bool {
         self.viewer.is_holding()
     }
@@ -239,10 +252,5 @@ impl TerminalPage {
 
     pub fn selected(&self) -> Option<String> {
         self.viewer.selected(&self.session.terminal.lock())
-    }
-
-    /// Ends the program.
-    pub fn end(&self) {
-        self.session.close();
     }
 }
