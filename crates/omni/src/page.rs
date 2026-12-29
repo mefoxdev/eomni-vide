@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 pub const AGENT: &str = "Find";
 
 pub enum Page {
-    /// The place of the agent. It can be left out.
-    Agent,
     Sessions,
     Terminal(Box<TerminalPage>),
 }
@@ -27,7 +25,8 @@ pub enum Page {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Saved {
-    /// It was saved by the name it had once.
+    /// It was a page once, and by its first name `videops`. Now it has a place
+    /// of its own, and this is only read.
     #[serde(alias = "videops")]
     Agent,
     Sessions,
@@ -39,7 +38,6 @@ pub enum Saved {
 impl Page {
     pub fn title(&self) -> String {
         match self {
-            Page::Agent => AGENT.into(),
             Page::Sessions => "Сессии".into(),
             Page::Terminal(page) => page.title(),
         }
@@ -51,7 +49,6 @@ impl Page {
 
     pub fn saved(&self) -> Saved {
         match self {
-            Page::Agent => Saved::Agent,
             Page::Sessions => Saved::Sessions,
             Page::Terminal(page) => Saved::Terminal {
                 session: page.number,

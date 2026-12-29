@@ -92,18 +92,24 @@ pub struct Place {
     pub cross: Option<u16>,
 }
 
+/// How long a title may be: as much as there is room for, within these.
 const LONGEST: usize = 24;
+const SHORTEST: usize = 8;
 
 impl Item {
-    fn width(&self) -> u16 {
-        let title = self.title.width().min(LONGEST) as u16;
+    fn width(&self, longest: usize) -> u16 {
+        let title = self.title.width().min(longest) as u16;
         2 + title + 2 * u16::from(self.mark.is_some()) + 2 * u16::from(self.has_cross)
     }
 }
 
 /// Which tabs are seen and where. The one that is shown is always among them.
 pub fn places(items: &[Item], active: usize, area: Rect) -> Vec<Place> {
-    let width = |range: &[Item]| range.iter().map(|i| i.width() + 1).sum::<u16>();
+    let all = |longest| items.iter().map(move |item| item.width(longest) + 1);
+    let mut lengths = (SHORTEST..=LONGEST).rev();
+    let longest = lengths.find(|longest| all(*longest).sum::<u16>() <= area.width);
+    let longest = longest.unwrap_or(SHORTEST);
+    let width = |range: &[Item]| range.iter().map(|i| i.width(longest) + 1).sum::<u16>();
     // no room for a mark that something is left out
     let mark = u16::from(area.width > 8);
     let active = active.min(items.len().saturating_sub(1));
@@ -119,10 +125,10 @@ pub fn places(items: &[Item], active: usize, area: Rect) -> Vec<Place> {
     let mut places = vec![];
     for (index, item) in items.iter().enumerate().skip(first) {
         let left = area.right().saturating_sub(x);
-        if left == 0 || item.width() > left && index != active {
+        if left == 0 || item.width(longest) > left && index != active {
             break;
         }
-        let width = item.width().min(left);
+        let width = item.width(longest).min(left);
         places.push(Place {
             index,
             area: Rect::new(x, area.y, width, 1),
@@ -133,7 +139,8 @@ pub fn places(items: &[Item], active: usize, area: Rect) -> Vec<Place> {
     places
 }
 
-pub fn bar(buffer: &mut Buffer, area: Rect, items: &[Item], active: usize) -> Vec<Place> {
+/// Gives the tabs that are seen, and the column after them.
+pub fn bar(buffer: &mut Buffer, area: Rect, items: &[Item], active: usize) -> (Vec<Place>, u16) {
     buffer.set_style(area, RAISED);
     let places = places(items, active, area);
     if places
@@ -162,7 +169,15 @@ pub fn bar(buffer: &mut Buffer, area: Rect, items: &[Item], active: usize) -> Ve
         let title = fit(&item.title, usize::from(room));
         text(buffer, from, y, room, &title, style);
     }
-    places
+    let end = places.last().map_or(area.x, |place| place.area.right());
+    let is_all = places
+        .last()
+        .is_none_or(|last| last.index + 1 == items.len());
+    if is_all || end >= area.right() {
+        return (places, end);
+    }
+    text(buffer, end, area.y, 1, "›", RAISED);
+    (places, end + 1)
 }
 
 // ---- lines ----
@@ -382,7 +397,13 @@ mod tests {
                 let last = places.last().unwrap();
                 assert!(last.area.right() <= area.right(), "{width} {active}");
                 let mut buffer = Buffer::empty(Rect::new(0, 0, width + 2, 1));
-                bar(&mut buffer, area, &items, active);
+                let (_, end) = bar(&mut buffer, area, &items, active);
+                assert!(end <= area.right());
+                // what is left out is told on both sides
+                let has = |mark| (2..width + 2).any(|x| buffer[(x, 0)].symbol() == mark);
+                let is_marked = last.area.right() < area.right();
+                assert_eq!(has("›"), last.index + 1 < items.len() && is_marked);
+                assert_eq!(has("‹"), places[0].index > 0 && width > 8);
             }
         }
     }
@@ -407,6 +428,19 @@ mod tests {
         lines(&mut buffer, &all, |_| PLAIN);
         let wanted = ["   │ │  ", "   ├─┴┬─", "   │  │ ", "───┼──┼─", "   │  │ "];
         assert_eq!(buffer, Buffer::with_lines(wanted));
+    }
+
+    #[test]
+    fn titles_give_way_before_a_tab_does() {
+        let items = items(&["fox@web-1: /var/log/nginx"; 4]);
+        let seen = |width| {
+            let places = places(&items, 0, Rect::new(0, 0, width, 1));
+            (places.len(), places[0].area.width)
+        };
+        assert_eq!(seen(200), (4, 28));
+        assert_eq!(seen(80), (4, 19));
+        assert_eq!(seen(51), (4, 12));
+        assert_eq!(seen(50), (3, 12));
     }
 
     #[test]

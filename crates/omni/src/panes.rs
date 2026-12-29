@@ -1,8 +1,5 @@
 //! How the panes of a tab share its place. What is in a pane is not known
 //! here, nor how the lines between them look.
-//!
-//! One pane may stand aside: the agent, or the list of sessions. It is at the
-//! left over the whole height, and what is opened never takes its place.
 
 use omni_tui::{Position, Rect};
 use serde::{Deserialize, Serialize};
@@ -31,9 +28,6 @@ pub enum Side {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Panes<T> {
     root: Option<Node<T>>,
-    /// The first pane stands aside. The root is then this pane, or a group of
-    /// it and of the rest.
-    has_aside: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,29 +53,25 @@ pub struct Line {
     pub way: Way,
 }
 
-/// What stands aside, and the rest, of a hundred.
-const ASIDE: (u32, u32) = (37, 63);
 /// Nobody can make a pane smaller than this.
 const LEAST: (u16, u16) = (4, 1);
 /// A shell with less than this is of no use, and none is opened.
 const ROOM: (u16, u16) = (20, 3);
 /// What programs are made for. With less across, new panes go under.
-const WIDE: u16 = 80;
+pub const WIDE: u16 = 80;
 /// How far a key moves a line.
 const STEP: (u16, u16) = (2, 1);
+
+impl<T> Default for Panes<T> {
+    fn default() -> Panes<T> {
+        Panes { root: None }
+    }
+}
 
 impl<T> Panes<T> {
     pub fn one(page: T) -> Panes<T> {
         Panes {
             root: Some(Node::Pane { page, used: 0 }),
-            has_aside: false,
-        }
-    }
-
-    pub fn aside(page: T) -> Panes<T> {
-        Panes {
-            has_aside: true,
-            ..Panes::one(page)
         }
     }
 
@@ -116,11 +106,6 @@ impl<T> Panes<T> {
 
     pub fn get(&self, index: usize) -> Option<&T> {
         self.iter().nth(index)
-    }
-
-    /// Whether this is the pane that stands aside.
-    pub fn is_aside(&self, index: usize) -> bool {
-        self.has_aside && index == 0
     }
 
     // ---- which one has the keys ----
@@ -164,8 +149,7 @@ impl<T> Panes<T> {
 
     /// Puts new panes after another one. `way`: how they follow it; those that
     /// stand so already make room together. `inner`: how the new ones follow
-    /// each other. What stands aside keeps its place: next to it means at the
-    /// end of the rest. Gives the place of the first new one.
+    /// each other. Gives the place of the first new one.
     pub fn add(
         &mut self,
         after: usize,
@@ -175,7 +159,6 @@ impl<T> Panes<T> {
     ) -> usize {
         let pane = |page| (1, Node::Pane { page, used: 0 });
         let mut parts: Vec<_> = pages.into_iter().map(pane).collect();
-        let count = parts.len();
         let new = match parts.pop() {
             None => return after,
             Some((_, only)) if parts.is_empty() => only,
@@ -184,29 +167,15 @@ impl<T> Panes<T> {
                 Node::Group { way: inner, parts }
             }
         };
-        let is_aside = self.is_aside(after);
-        self.root = Some(match self.root.take() {
-            None => new,
-            Some(Node::Group {
-                way: own,
-                mut parts,
-            }) if self.has_aside => {
-                if let Some((weight, rest)) = parts.pop() {
-                    let rest = match after.checked_sub(1) {
-                        None => rest.then(Way::Down, new),
-                        Some(after) => rest.beside(after, way, new),
-                    };
-                    parts.push((weight, rest));
-                }
-                Node::Group { way: own, parts }
+        match self.root.take() {
+            None => {
+                self.root = Some(new);
+                0
             }
-            Some(aside) if self.has_aside => pair(aside, new),
-            Some(root) => root.beside(after, way, new),
-        });
-        if is_aside {
-            self.len() - count
-        } else {
-            after + 1
+            Some(root) => {
+                self.root = Some(root.beside(after, way, new));
+                after + 1
+            }
         }
     }
 
@@ -235,8 +204,6 @@ impl<T> Panes<T> {
                 now.width < before.width || now.height < before.height
             };
             let givers = areas.iter().zip(&before).filter(gives).map(|(now, _)| now);
-            // what stands aside is made to be narrow
-            let givers = givers.filter(|now| !self.has_aside || **now != areas[0]);
             let fits = |area: &Rect| area.width >= width && area.height >= ROOM.1;
             let is_enough = new.iter().chain(givers).all(fits);
             is_enough.then_some((way, new))
@@ -245,59 +212,22 @@ impl<T> Panes<T> {
 
     /// The place of a pane that goes is taken by those next to it.
     pub fn take(&mut self, index: usize) -> Option<T> {
-        let is_aside = self.is_aside(index);
         let (page, rest) = self.root.take()?.without(index);
         self.root = rest;
-        if page.is_some() && is_aside {
-            self.has_aside = false;
-        }
         page
-    }
-
-    /// Puts a page aside, if nothing is there.
-    pub fn put_aside(&mut self, page: T) {
-        if self.has_aside {
-            return;
-        }
-        let aside = Node::Pane { page, used: 0 };
-        self.root = Some(match self.root.take() {
-            None => aside,
-            Some(rest) => pair(aside, rest),
-        });
-        self.has_aside = true;
     }
 
     /// The same panes with something else in them. Those that give nothing are
     /// left out.
     pub fn keep<U>(self, mut keep: impl FnMut(T) -> Option<U>) -> Panes<U> {
-        let mut is_first = true;
-        let mut has_aside = self.has_aside;
-        let mut one = |page| {
-            let kept = keep(page);
-            if std::mem::take(&mut is_first) && kept.is_none() {
-                has_aside = false;
-            }
-            kept
-        };
-        let root = self.root.and_then(|root| root.keep(&mut one));
-        let is_sound = match &root {
-            // it may come from another omni
-            Some(Node::Group { way, parts }) => {
-                *way == Way::Across && matches!(parts[..], [(_, Node::Pane { .. }), _])
-            }
-            Some(Node::Pane { .. }) => true,
-            None => false,
-        };
         Panes {
-            has_aside: has_aside && is_sound,
-            root,
+            root: self.root.and_then(|root| root.keep(&mut keep)),
         }
     }
 
     pub fn as_ref(&self) -> Panes<&T> {
         Panes {
             root: self.root.as_ref().map(Node::as_ref),
-            has_aside: self.has_aside,
         }
     }
 
@@ -325,10 +255,12 @@ impl<T> Panes<T> {
     }
 
     /// Moves the line at the right or at the bottom of a pane, or the one on
-    /// the other side when there is none.
-    pub fn nudge(&mut self, index: usize, side: Side, area: Rect) {
+    /// the other side when there is none. False: there is neither.
+    pub fn nudge(&mut self, index: usize, side: Side, area: Rect) -> bool {
         let (areas, lines) = self.walk(area);
-        let Some(own) = areas.get(index) else { return };
+        let Some(own) = areas.get(index) else {
+            return false;
+        };
         let way = match side {
             Side::Left | Side::Right => Way::Across,
             Side::Up | Side::Down => Way::Down,
@@ -342,7 +274,7 @@ impl<T> Panes<T> {
             Way::Across => at(own.right(), own.y).or_else(|| at(before_x, own.y)),
             Way::Down => at(own.x, own.bottom()).or_else(|| at(own.x, before_y)),
         };
-        let Some(line) = line else { return };
+        let Some(line) = line else { return false };
         let Rect { x, y, .. } = lines[line].area;
         let to = match side {
             Side::Left => Position::new(x.saturating_sub(STEP.0), y),
@@ -351,13 +283,7 @@ impl<T> Panes<T> {
             Side::Down => Position::new(x, y.saturating_add(STEP.1)),
         };
         self.drag(line, to, area);
-    }
-}
-
-fn pair<T>(aside: Node<T>, rest: Node<T>) -> Node<T> {
-    Node::Group {
-        way: Way::Across,
-        parts: vec![(ASIDE.0, aside), (ASIDE.1, rest)],
+        true
     }
 }
 
@@ -628,19 +554,20 @@ mod tests {
     use super::*;
 
     const AREA: Rect = Rect {
-        x: 0,
+        x: 59,
         y: 1,
-        width: 201,
+        width: 126,
         height: 50,
     };
+    const WINDOW: Rect = Rect { width: 201, ..AREA };
 
     fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
         Rect::new(x, y, width, height)
     }
 
-    /// The picture the user has asked for: the agent and two terminals.
+    /// One at the left, and two at the right, one over the other.
     fn sample() -> Panes<char> {
-        let mut panes = Panes::aside('a');
+        let mut panes = Panes::one('a');
         assert_eq!(panes.add(0, Way::Across, Way::Down, ['1', '2']), 1);
         panes
     }
@@ -663,38 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_is_at_the_left_and_two_terminals_at_the_right() {
-        let mut panes = sample();
-        let areas = [
-            rect(0, 1, 74, 50),
-            rect(75, 1, 126, 25),
-            rect(75, 27, 126, 24),
-        ];
-        assert_eq!(panes.areas(AREA), areas);
-        let lines = panes.lines(AREA);
-        assert_eq!(lines[0].area, rect(74, 1, 1, 50));
-        assert_eq!(lines[1].area, rect(75, 26, 126, 1));
-        // what is opened from the agent comes under the others
-        assert_eq!(panes.add(0, Way::Across, Way::Down, ['3']), 3);
-        assert_eq!(row(&panes), "a123");
-        assert_eq!(panes.areas(AREA)[0], areas[0]);
-        let heights: Vec<_> = panes.areas(AREA).iter().map(|a| a.height).collect();
-        assert_eq!(heights, [50, 16, 16, 16]);
-        // beside a terminal: the agent does not give a cell of its own
-        assert_eq!(panes.add(2, Way::Across, Way::Down, ['x']), 3);
-        assert_eq!(row(&panes), "a12x3");
-        assert_eq!(panes.areas(AREA)[0], areas[0]);
-        // without the agent they have the whole tab, and with it as before
-        let with = panes.areas(AREA);
-        assert_eq!(panes.take(0), Some('a'));
-        assert!(!panes.is_aside(0));
-        assert_eq!(panes.areas(AREA)[0], rect(0, 1, 201, 16));
-        panes.put_aside('a');
-        assert_eq!(panes.areas(AREA), with);
-        assert!(panes.is_aside(0));
-    }
-
-    #[test]
     fn new_panes_go_where_there_is_room() {
         let one = Panes::one('1');
         let plan = |panes: &Panes<char>, after, inner, count, width, height| {
@@ -707,6 +602,7 @@ mod tests {
         // beside, while both have 80 columns
         let wide = plan(&one, 0, Way::Down, 1, 161, 50);
         assert_eq!(wide, Some((Way::Across, vec![(80, 50)])));
+        // else under it: twice, and there are two one over the other
         let narrow = plan(&one, 0, Way::Down, 1, 160, 50);
         assert_eq!(narrow, Some((Way::Down, vec![(160, 24)])));
         let two = plan(&one, 0, Way::Down, 2, 200, 50);
@@ -718,18 +614,14 @@ mod tests {
         let low = plan(&one, 0, Way::Down, 1, 100, 6);
         assert_eq!(low, Some((Way::Across, vec![(49, 6)])));
         assert_eq!(plan(&one, 0, Way::Down, 1, 30, 6), None);
-        // the agent is narrow, and that is no obstacle
-        let mut panes = Panes::aside('a');
-        let first = plan(&panes, 0, Way::Down, 1, 50, 20);
-        assert_eq!(first.unwrap().1, [(31, 20)]);
-        panes.add(0, Way::Across, Way::Down, ['1']);
-        // so the command given twice makes the picture that was asked for
-        let next = plan(&panes, 1, Way::Down, 1, 201, 50);
-        assert_eq!(next, Some((Way::Down, vec![(126, 24)])));
+        // in a new tab they have all of it
+        let two = plan(&Panes::default(), 0, Way::Down, 2, 98, 50);
+        assert_eq!(two.unwrap().1, [(98, 25), (98, 24)]);
         // and there is an end to it
+        let mut panes = Panes::one('1');
         let count = std::iter::from_fn(|| {
-            let (way, _) = panes.plan(1, Way::Down, 1, AREA)?;
-            Some(panes.add(1, way, Way::Down, ['n']))
+            let (way, _) = panes.plan(0, Way::Down, 1, AREA)?;
+            Some(panes.add(0, way, Way::Down, ['n']))
         });
         assert!(count.take(100).count() > 10);
         let areas = panes.areas(AREA);
@@ -745,20 +637,16 @@ mod tests {
         assert_eq!(panes.add(0, Way::Across, Way::Down, ['2']), 1);
         assert_eq!(panes.add(0, Way::Across, Way::Across, ['3', '4']), 1);
         assert_eq!(row(&panes), "1342");
-        let widths = panes
-            .areas(AREA)
-            .iter()
-            .map(|a| a.width)
-            .collect::<Vec<_>>();
+        let widths: Vec<_> = panes.areas(WINDOW).iter().map(|a| a.width).collect();
         assert_eq!(widths, [50, 49, 50, 49]);
         // two of them, one over the other, stay together
         assert_eq!(panes.add(3, Way::Across, Way::Down, ['5', '6']), 4);
-        let areas = panes.areas(AREA);
+        let areas = panes.areas(WINDOW);
         assert_eq!(
             (areas[4].x, areas[4].bottom() + 1),
             (areas[5].x, areas[5].y)
         );
-        check(&panes, AREA);
+        check(&panes, WINDOW);
     }
 
     #[test]
@@ -772,11 +660,10 @@ mod tests {
         assert_eq!((panes.active(), panes.get(1)), (1, Some(&'2')));
         assert_eq!(panes.take(1), Some('2'));
         assert_eq!((panes.active(), panes.len()), (0, 1));
-        assert!(panes.is_aside(0));
         assert_eq!((panes.take(3), panes.take(0)), (None, Some('a')));
         assert!(panes.is_empty());
         assert_eq!((panes.active(), panes.take(0)), (0, None));
-        panes.add(0, Way::Down, Way::Down, ['z']);
+        assert_eq!(panes.add(5, Way::Down, Way::Down, ['z']), 0);
         assert_eq!(row(&panes), "z");
     }
 
@@ -804,23 +691,26 @@ mod tests {
     #[test]
     fn a_line_goes_where_it_is_dragged_and_stops_at_the_end() {
         let mut panes = sample();
-        panes.drag(0, Position::new(100, 9), AREA);
-        assert_eq!(panes.areas(AREA)[0].width, 100);
-        assert_eq!(panes.areas(AREA)[1].width, 100);
-        panes.drag(1, Position::new(0, 11), AREA);
-        assert_eq!(panes.areas(AREA)[1].height, 10);
-        assert_eq!(panes.areas(AREA)[0].width, 100);
+        panes.drag(0, Position::new(100, 9), WINDOW);
+        assert_eq!(panes.areas(WINDOW)[0].width, 41);
+        assert_eq!(panes.areas(WINDOW)[1].width, 159);
+        panes.drag(1, Position::new(0, 11), WINDOW);
+        assert_eq!(panes.areas(WINDOW)[1].height, 10);
+        assert_eq!(panes.areas(WINDOW)[0].width, 41);
         // the size of the tab changes, and the shares stay
-        let half = Rect { width: 101, ..AREA };
-        assert_eq!(panes.areas(half)[0].width, 50);
+        let half = Rect {
+            width: 101,
+            ..WINDOW
+        };
+        assert_eq!(panes.areas(half)[0].width, 21);
         for x in [0, 500] {
-            panes.drag(0, Position::new(x, 0), AREA);
-            assert!(panes.areas(AREA).iter().all(|a| a.width >= LEAST.0));
-            check(&panes, AREA);
+            panes.drag(0, Position::new(x, 0), WINDOW);
+            assert!(panes.areas(WINDOW).iter().all(|a| a.width >= LEAST.0));
+            check(&panes, WINDOW);
         }
         // there is no such line
         let before = panes.clone();
-        panes.drag(2, Position::new(9, 9), AREA);
+        panes.drag(2, Position::new(9, 9), WINDOW);
         assert_eq!(panes, before);
     }
 
@@ -828,20 +718,22 @@ mod tests {
     fn keys_move_the_line_the_way_they_point() {
         let mut panes = sample();
         let line = |panes: &Panes<char>, index: usize| panes.lines(AREA)[index].area;
+        let start = line(&panes, 0).x;
         // the same line from both sides
         for pane in [0, 1] {
-            panes.nudge(pane, Side::Right, AREA);
+            assert!(panes.nudge(pane, Side::Right, AREA));
         }
-        assert_eq!(line(&panes, 0).x, 78);
+        assert_eq!(line(&panes, 0).x, start + 4);
         panes.nudge(2, Side::Left, AREA);
-        assert_eq!(line(&panes, 0).x, 76);
+        assert_eq!(line(&panes, 0).x, start + 2);
+        let start = line(&panes, 1).y;
         panes.nudge(1, Side::Down, AREA);
         panes.nudge(2, Side::Down, AREA);
         panes.nudge(2, Side::Up, AREA);
-        assert_eq!(line(&panes, 1).y, 27);
-        // nothing is over or under the agent
+        assert_eq!(line(&panes, 1).y, start + 1);
+        // nothing is over or under the first
         let before = panes.clone();
-        panes.nudge(0, Side::Down, AREA);
+        assert!(!panes.nudge(0, Side::Down, AREA));
         assert_eq!(panes, before);
     }
 
@@ -861,7 +753,7 @@ mod tests {
             }
             for side in [Side::Left, Side::Right, Side::Up, Side::Down] {
                 let mut moved = panes.clone();
-                (0..panes.len()).for_each(|pane| moved.nudge(pane, side, area));
+                (0..panes.len()).for_each(|pane| _ = moved.nudge(pane, side, area));
                 check(&moved, area);
             }
         }
@@ -872,7 +764,7 @@ mod tests {
         let mut panes = sample();
         panes.add(2, Way::Across, Way::Down, ['3']);
         panes.choose(2);
-        panes.drag(0, Position::new(60, 9), AREA);
+        panes.drag(0, Position::new(100, 9), AREA);
         let text = serde_json::to_string(&panes).unwrap();
         let again: Panes<char> = serde_json::from_str(&text).unwrap();
         assert_eq!(again, panes);
@@ -881,10 +773,9 @@ mod tests {
         assert_eq!(row(&less), "a13");
         assert_eq!(less.areas(AREA)[0], panes.areas(AREA)[0]);
         check(&less, AREA);
-        let none = again.clone().keep(|page| (page == 'a').then_some(page));
-        assert_eq!((row(&none), none.is_aside(0)), ("a".into(), true));
         let rest = again.keep(|page| (page != 'a').then_some(page));
-        assert_eq!((row(&rest), rest.is_aside(0)), ("123".into(), false));
+        assert_eq!(row(&rest), "123");
+        assert_eq!(rest.areas(AREA)[0].x, AREA.x);
         assert!(rest.keep(|_| None::<char>).is_empty());
     }
 
@@ -897,8 +788,7 @@ mod tests {
             format!("[0, {pane}], [4294967295, {pane}], [7, {pane}]"),
         ];
         for parts in parts {
-            let text =
-                format!(r#"{{"root": {{"way": "down", "parts": [{parts}]}}, "has_aside": true}}"#);
+            let text = format!(r#"{{"root": {{"way": "down", "parts": [{parts}]}}}}"#);
             let panes: Panes<char> = serde_json::from_str(&text).unwrap();
             let mut panes = panes.keep(Some);
             panes.choose(0);

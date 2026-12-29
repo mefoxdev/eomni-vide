@@ -1,6 +1,7 @@
 //! How the desk looks, and what is under the mouse. Nothing is decided here.
 
 use crate::desk::{Command, Desk, Over, Question, Target};
+use crate::frame::Frame;
 use crate::page::{AGENT, Page};
 use crate::panes::Way;
 use omni_term::terminal::CursorShape;
@@ -41,8 +42,8 @@ impl Places {
     }
 }
 
-/// The part of the screen that a tab has.
-pub fn page_area(screen: Rect) -> Rect {
+/// Where questions and texts are to lie: the bar of tabs stays free.
+fn below_the_bar(screen: Rect) -> Rect {
     Rect {
         y: screen.y + 1.min(screen.height),
         height: screen.height.saturating_sub(1),
@@ -57,11 +58,16 @@ pub fn draw(
     buffer: &mut Buffer,
     places: &mut Places,
 ) -> Option<Cursor> {
-    let screen = buffer.area;
-    let page = page_area(screen);
+    let page = below_the_bar(buffer.area);
+    let frame = desk.frame();
     places.targets.clear();
-    draw_bar(desk, mode, buffer, screen, places);
+    draw_bar(desk, mode, buffer, frame.bar, places);
     let cursor = draw_panes(desk, buffer, places);
+    if let Some(area) = frame.agent {
+        places.put(area, Target::Agent);
+        draw_agent(desk, buffer, area);
+    }
+    draw_borders(desk, frame, buffer, places);
     draw_notice(desk, buffer, page);
     match &desk.over {
         Some(Over::Menu(line)) => draw_menu(desk, *line, buffer, page, places),
@@ -83,10 +89,11 @@ fn draw_panes(desk: &mut Desk, buffer: &mut Buffer, places: &mut Places) -> Opti
     for (pane, area) in areas.iter().enumerate() {
         places.put(*area, Target::Pane(pane));
     }
-    match desk.tab().and_then(|tab| tab.get(0)) {
-        Some(Page::Agent) => draw_agent(desk, buffer, areas[0]),
-        Some(Page::Sessions) => draw_sessions(desk, active == 0, buffer, areas[0], places),
-        _ => {}
+    if let (Some(Page::Sessions), Some(area)) =
+        (desk.tab().and_then(|tab| tab.get(0)), areas.first())
+    {
+        let has_keys = !desk.is_in_agent();
+        draw_sessions(desk, has_keys, buffer, *area, places);
     }
     let mut cursor = None;
     let mut before = std::mem::take(&mut places.pictures);
@@ -122,38 +129,43 @@ fn draw_panes(desk: &mut Desk, buffer: &mut Buffer, places: &mut Places) -> Opti
             cursor = seen;
         }
     }
-
-    draw_borders(desk, areas.get(active).copied(), active, buffer, places);
-    cursor
+    cursor.filter(|_| !desk.is_in_agent())
 }
 
-/// `own`: the place of the pane that has the keys.
-fn draw_borders(
-    desk: &Desk,
-    own: Option<Rect>,
-    active: usize,
-    buffer: &mut Buffer,
-    places: &mut Places,
-) {
+fn draw_borders(desk: &Desk, frame: Frame, buffer: &mut Buffer, places: &mut Places) {
     let borders = desk.borders();
+    let agents = frame.line.map(|area| crate::panes::Line {
+        area,
+        way: Way::Across,
+    });
+    let all = || borders.iter().chain(&agents);
     let line = |line: &crate::panes::Line| Line {
         area: line.area,
         is_upright: line.way == Way::Across,
     };
-    let lines: Vec<Line> = borders.iter().map(line).collect();
-    let own = own.unwrap_or_default();
+    let lines: Vec<Line> = all().map(line).collect();
+    // the place of who has the keys, and whether it is before the line when
+    // there is one line only
+    let active = desk.tab().map_or(0, |tab| tab.active());
+    let (own, is_first) = match frame.agent.filter(|_| desk.is_in_agent()) {
+        Some(area) => (area, true),
+        None => {
+            let own = desk.areas().get(active).copied();
+            (own.unwrap_or_default(), active == 0 && agents.is_none())
+        }
+    };
     widgets::lines(buffer, &lines, |place| {
         let is_next = |place: u16, from: u16, to: u16| place + 1 >= from && place <= to;
         let is_near = is_next(place.x, own.x, own.right()) && is_next(place.y, own.y, own.bottom());
-        // with two panes the line is next to both: each has its half of it
-        let half = match borders.as_slice() {
-            [line] => {
-                let area = line.area;
-                let is_first_half = match line.way {
-                    Way::Across => place.y < area.y + area.height.div_ceil(2),
-                    Way::Down => place.x < area.x + area.width.div_ceil(2),
+        // the line between two is next to both: each has its half of it
+        let half = match lines.as_slice() {
+            [Line { area, is_upright }] => {
+                let is_first_half = if *is_upright {
+                    place.y < area.y + area.height.div_ceil(2)
+                } else {
+                    place.x < area.x + area.width.div_ceil(2)
                 };
-                is_first_half == (active == 0)
+                is_first_half == is_first
             }
             _ => true,
         };
@@ -161,6 +173,9 @@ fn draw_borders(
     });
     for (line, border) in borders.iter().enumerate() {
         places.put(border.area, Target::Border(line));
+    }
+    if let Some(line) = agents {
+        places.put(line.area, Target::AgentBorder);
     }
 }
 
@@ -173,11 +188,13 @@ fn paste(from: &Buffer, to: &mut Buffer, area: Rect) {
 fn draw_agent(desk: &Desk, buffer: &mut Buffer, area: Rect) {
     let area = inset(area);
     let menu = desk.settings.menu.name();
+    let hint = Command::Agent.hint();
     let texts = [
         (AGENT.into(), TITLE),
         ("Здесь будет агент. Его пока нет.".into(), PLAIN),
+        (format!("Перейти сюда и обратно: {hint}."), QUIET),
         (
-            format!("Терминалы справа от него: {menu}, затем T — один или V — два."),
+            format!("Терминалы рядом: {menu}, затем T — один или V — два."),
             QUIET,
         ),
         (format!("Скрыть: {menu}, затем A."), QUIET),
@@ -242,7 +259,7 @@ fn inset(area: Rect) -> Rect {
     )
 }
 
-fn draw_bar(desk: &Desk, mode: &str, buffer: &mut Buffer, screen: Rect, places: &mut Places) {
+fn draw_bar(desk: &Desk, mode: &str, buffer: &mut Buffer, bar: Rect, places: &mut Places) {
     let menu = format!(" {} меню ", desk.settings.menu.name());
     let mode = if mode.is_empty() {
         String::new()
@@ -250,10 +267,6 @@ fn draw_bar(desk: &Desk, mode: &str, buffer: &mut Buffer, screen: Rect, places: 
         format!(" {mode} ")
     };
     let width = |text: &str| text.chars().count() as u16;
-    let bar = Rect {
-        height: 1.min(screen.height),
-        ..screen
-    };
     buffer.set_style(bar, RAISED);
     let items: Vec<Item> = desk
         .strip
@@ -263,15 +276,17 @@ fn draw_bar(desk: &Desk, mode: &str, buffer: &mut Buffer, screen: Rect, places: 
             // drawn by omni and not a part of the title: a program cannot give
             // itself this mark
             let is_agents = panes.iter().any(|page| match page {
-                Page::Agent => true,
                 Page::Sessions => false,
                 Page::Terminal(page) => desk.is_agents(page.number),
             });
             let calls = |page: &Page| matches!(page, Page::Terminal(page) if page.calls);
-            // what stands aside gives its name to the tab
-            let named = if panes.is_aside(0) { 0 } else { panes.active() };
+            let title = panes.get(panes.active()).map_or(String::new(), Page::title);
             Item {
-                title: panes.get(named).map_or(String::new(), Page::title),
+                // the menu shows a tab by its number
+                title: match index {
+                    0..9 => format!("{} {title}", index + 1),
+                    _ => title,
+                },
                 mark: if panes.iter().any(calls) {
                     Some(('●', Color::Yellow))
                 } else {
@@ -298,14 +313,17 @@ fn draw_bar(desk: &Desk, mode: &str, buffer: &mut Buffer, screen: Rect, places: 
         width: right.saturating_sub(bar.x + plus),
         ..bar
     };
-    let tabs = widgets::bar(buffer, room, &items, desk.strip.active());
+    let (tabs, end) = widgets::bar(buffer, room, &items, desk.strip.active());
     for tab in &tabs {
+        // the agent lies over this one
+        if desk.frame().is_covered() {
+            buffer.set_style(tab.area, RAISED.remove_modifier(Modifier::BOLD));
+        }
         places.put(tab.area, Target::Tab(tab.index));
         if let Some(cross) = tab.cross {
             places.put(Rect::new(cross, bar.y, 1, 1), Target::Cross(tab.index));
         }
     }
-    let end = tabs.last().map_or(bar.x, |tab| tab.area.right());
     if end + plus <= right {
         widgets::text(buffer, end, bar.y, plus, " + ", RAISED);
         places.put(Rect::new(end, bar.y, plus, 1), Target::Open);
@@ -384,7 +402,7 @@ fn draw_sessions(
 fn draw_menu(desk: &Desk, chosen: usize, buffer: &mut Buffer, page: Rect, places: &mut Places) {
     let commands = desk.commands();
     let width = |text: &str| text.chars().count() as u16;
-    let names = commands.iter().map(|c| width(c.name())).max().unwrap_or(0);
+    let names = commands.iter().map(|c| width(&c.name())).max().unwrap_or(0);
     let hints = Command::ALL.map(|c| width(c.hint())).into_iter().max();
     let menu = desk.settings.menu.name();
     let foot = format!("1–9 — вкладка по номеру, ещё раз {menu} — отдать её программе");
@@ -401,10 +419,11 @@ fn draw_menu(desk: &Desk, chosen: usize, buffer: &mut Buffer, page: Rect, places
         let letter = command.letter().to_ascii_uppercase().to_string();
         widgets::text(buffer, line.x + 1, y, 1, &letter, style);
         let room = line.width.saturating_sub(4);
-        widgets::text(buffer, line.x + 4, y, room, command.name(), style);
+        let name = command.name();
+        widgets::text(buffer, line.x + 4, y, room, &name, style);
         let key = command.hint();
         let from = line.right().saturating_sub(width(key) + 1);
-        if from > line.x + 4 + width(command.name()) {
+        if from > line.x + 4 + width(&name) {
             widgets::text(buffer, from, y, width(key), key, style);
         }
     }

@@ -1,9 +1,10 @@
 //! What a person has set once and for all: `~/.config/omni/settings.json`.
 //!
 //! ```json
-//! { "agent": true, "menu": "ctrl+space" }
+//! { "agent": true, "agent_width": 37, "menu": "ctrl+space" }
 //! ```
 
+use crate::frame::USUAL_WIDTH;
 use omni_term::keys::{Key, KeyEvent, Modifiers, encode};
 use omni_term::terminal::Modes;
 use omni_tui::input::{Decoder, Event};
@@ -15,6 +16,8 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     /// The agent is shown.
     pub agent: bool,
+    /// Its share of the window, of a thousand. In the file it is of a hundred.
+    pub agent_width: u16,
     /// The key of the menu.
     pub menu: Shortcut,
     /// Where they are kept. None: nowhere.
@@ -25,6 +28,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             agent: true,
+            agent_width: USUAL_WIDTH,
             menu: Shortcut {
                 held: Modifiers::CONTROL,
                 key: Key::Char(' '),
@@ -51,7 +55,7 @@ impl Settings {
         }
     }
 
-    fn load_from(path: PathBuf) -> (Settings, Vec<String>) {
+    pub fn load_from(path: PathBuf) -> (Settings, Vec<String>) {
         let mut wrong = vec![];
         let mut settings = Settings::default();
         match read(&path) {
@@ -73,6 +77,13 @@ impl Settings {
                 "В settings.json agent может быть true или false, а не {other}."
             )),
         }
+        match all.get("agent_width").map(|width| (width, width.as_f64())) {
+            None => {}
+            Some((_, Some(width @ 1.0..=99.0))) => self.agent_width = (width * 10.).round() as u16,
+            Some((other, _)) => wrong.push(format!(
+                "В settings.json agent_width — это ширина в процентах от 1 до 99, а не {other}."
+            )),
+        }
         let menu = match all.get("menu") {
             None => return,
             Some(Value::String(text)) => Shortcut::parse(text),
@@ -88,15 +99,26 @@ impl Settings {
         }
     }
 
-    /// Only this one is written: the rest of the file stays as the person has
-    /// left it. A file with a mistake is not touched at all.
     pub fn save_agent(&self) -> io::Result<()> {
+        self.save("agent", self.agent.into())
+    }
+
+    pub fn save_agent_width(&self) -> io::Result<()> {
+        let width = f64::from(self.agent_width) / 10.;
+        self.save("agent_width", width.into())
+    }
+
+    /// Only this one is written: the rest of the file stays as the person, or
+    /// another omni, has left it. A file with a mistake is not touched at all.
+    fn save(&self, name: &str, value: Value) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         let mut all = read(path)?;
-        all.remove(OLD_AGENT);
-        all.insert("agent".into(), self.agent.into());
+        if name == "agent" {
+            all.remove(OLD_AGENT);
+        }
+        all.insert(name.into(), value);
         if let Some(directory) = path.parent() {
             std::fs::create_dir_all(directory)?;
         }
@@ -275,6 +297,12 @@ mod tests {
         let (settings, wrong) = read_all(r#"{"menu": "f12", "agent": "no", "other": []}"#);
         assert_eq!((settings.menu.name(), settings.agent), ("F12".into(), true));
         assert_eq!(wrong.len(), 1);
+        let (settings, wrong) = read_all(r#"{"agent_width": 41.5}"#);
+        assert_eq!((settings.agent_width, wrong.len()), (415, 0));
+        for text in ["0", "100", "\"40\"", "-1e300"] {
+            let (settings, wrong) = read_all(&format!("{{\"agent_width\": {text}}}"));
+            assert_eq!((settings, wrong.len()), (usual.clone(), 1), "{text}");
+        }
         // the name before
         assert!(!read_all(r#"{"videops": false}"#).0.agent);
     }
@@ -295,6 +323,12 @@ mod tests {
         let there: Value = serde_json::from_str(&text).unwrap();
         let wanted = serde_json::json!({"agent": false, "menu": "alt+m", "mine": [1]});
         assert_eq!(there, wanted);
+        // another omni has not turned the agent off, and does not turn it on
+        settings.agent = true;
+        settings.agent_width = 412;
+        settings.save_agent_width().unwrap();
+        let (again, _) = Settings::load_from(path.clone());
+        assert_eq!((again.agent, again.agent_width), (false, 412));
         // a comma is missing: the menu opens, and the file is not lost
         let broken = "{\"menu\": \"f12\" \"mine\": 1}";
         let (settings, wrong) = of(broken);

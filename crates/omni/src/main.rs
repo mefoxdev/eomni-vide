@@ -3,6 +3,7 @@
 //! the same.
 
 mod desk;
+mod frame;
 mod page;
 mod panes;
 mod settings;
@@ -107,7 +108,7 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
     let theme = theme(&features);
     let around = Around {
         theme,
-        area: page_area(size),
+        window: window(size),
         cell: (size.cell_width, size.cell_height),
     };
     let (settings, wrong) = Settings::load();
@@ -142,7 +143,7 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
             if held.or(then).is_some() {
                 soon(held.or(then));
             } else {
-                desk.resize(page_area(size), (size.cell_width, size.cell_height));
+                desk.resize(window(size), (size.cell_width, size.cell_height));
                 let bytes = screen.draw(|buffer| view::draw(&mut desk, mode, buffer, &mut places));
                 tty.write(&bytes)?;
                 drawn = Some(Instant::now());
@@ -234,8 +235,8 @@ fn hear(desk: &mut Desk, event: Event, places: &Places) {
     }
 }
 
-fn page_area(size: tty::Size) -> Rect {
-    view::page_area(Rect::new(0, 0, size.columns, size.rows))
+fn window(size: tty::Size) -> Rect {
+    Rect::new(0, 0, size.columns, size.rows)
 }
 
 /// The colours of this terminal, for programs in it that ask.
