@@ -5,13 +5,14 @@ use crate::keyboard::{Heard, Keyboard};
 use crate::paint::{Frame, Metrics, Painter, Picture, View, grounds, hsla};
 use crate::session::Session;
 use gpui::{
-    Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle, Hsla,
-    KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, UTF16Selection, Window, canvas, div,
-    prelude::*,
+    Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Hsla, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, ScrollDelta,
+    ScrollEvent, UTF16Selection, Window, canvas, div, prelude::*,
 };
 use omni_term::input;
 use omni_term::keys::{self, Key, KeyEvent, Kind, Modifiers};
+use omni_term::mouse::{self, Action, Button};
 use omni_term::style::Rgb;
 use omni_term::terminal::{Event, Mouse, Size};
 use std::cell::RefCell;
@@ -41,8 +42,14 @@ pub struct TerminalView {
     reversed: bool,
     /// When the program last called for attention.
     rung: Option<Instant>,
-    /// The part of a line the wheel has moved and no arrow was sent for.
-    unsent: f64,
+    /// The left button is down and text is being selected.
+    selecting: bool,
+    /// Buttons the program has been told of and that are still down.
+    buttons: Vec<Button>,
+    /// The cell the program believes the mouse is over.
+    pointed: Option<(usize, usize)>,
+    /// What the wheel has moved, across and down, and was not enough to send.
+    unsent: (f64, f64),
     pub pictures: Vec<Picture>,
     pub frames: Option<FrameLog>,
 }
@@ -69,8 +76,11 @@ impl TerminalView {
         cx.on_focus(&focus, window, |view, _, cx| {
             cx.global_mut::<Keyboard>().forget();
             view.pressed.clear();
+            view.tell_focus(true);
         })
         .detach();
+        cx.on_blur(&focus, window, |view, _, _| view.tell_focus(false))
+            .detach();
         let (changed, events) = (session.changed.clone(), session.events.clone());
         cx.spawn(async move |view, cx| {
             while changed.recv().await.is_ok() {
@@ -106,7 +116,10 @@ impl TerminalView {
             reversal: (0, Instant::now()),
             reversed: false,
             rung: None,
-            unsent: 0.,
+            selecting: false,
+            buttons: vec![],
+            pointed: None,
+            unsent: (0., 0.),
             pictures: vec![],
             frames: None,
         }
@@ -323,57 +336,161 @@ impl TerminalView {
         Some((line, (x as usize).min(last)))
     }
 
+    /// The mouse belongs to the program, if it wants it. With Shift it is
+    /// always the person's, and so is it over the history, which the program
+    /// knows nothing of.
+    fn is_programs(&self, held: gpui::Modifiers) -> bool {
+        let wanted = self.session.terminal.lock().modes().mouse != Mouse::Off;
+        wanted && !held.shift && self.top.is_none()
+    }
+
+    fn tell(&mut self, action: Action, at: Point<Pixels>, held: gpui::Modifiers) {
+        let Some((metrics, bounds)) = self.metrics else {
+            return;
+        };
+        let (modes, size) = {
+            let terminal = self.session.terminal.lock();
+            (terminal.modes(), terminal.size())
+        };
+        // a button that is held is followed outside the window too
+        let cell = |at: Pixels, one: Pixels, count: usize| {
+            ((at.max(Pixels::ZERO) / one) as usize).min(count - 1)
+        };
+        let x = cell(at.x - bounds.left(), metrics.cell.width, size.columns);
+        let y = cell(at.y - bounds.top(), metrics.cell.height, size.rows);
+        let was = self.pointed.replace((x, y));
+        if matches!(action, Action::Move(_)) && was == Some((x, y)) {
+            return;
+        }
+        let held = Modifiers {
+            shift: held.shift,
+            alt: held.alt,
+            control: held.control,
+            ..Modifiers::NONE
+        };
+        self.session.write(mouse::encode(action, x, y, held, modes));
+    }
+
+    fn tell_focus(&mut self, has: bool) {
+        let modes = self.session.terminal.lock().modes();
+        self.session.write(mouse::focus(has, modes));
+    }
+
     fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.selection = self.place(event.position).map(|p| (p, p));
+        if self.is_programs(event.modifiers) {
+            let button = button(event.button);
+            self.buttons.push(button);
+            self.tell(Action::Press(button), event.position, event.modifiers);
+            self.selection = None;
+        } else if event.button == MouseButton::Left {
+            self.selecting = true;
+            self.selection = self.place(event.position).map(|p| (p, p));
+        } else if event.button == MouseButton::Middle {
+            self.paste_from(cx.read_from_primary(), cx);
+        }
         cx.notify();
     }
 
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.pressed_button == Some(MouseButton::Left)
-            && let (Some((from, _)), Some(to)) = (self.selection, self.place(event.position))
-        {
-            self.selection = Some((from, to));
-            cx.notify();
+    /// `inside`: the mouse is over the terminal. What has begun there goes on
+    /// outside of it.
+    fn mouse_move(&mut self, event: &MouseMoveEvent, inside: bool, cx: &mut Context<Self>) {
+        if self.selecting {
+            if let (Some((from, _)), Some(to)) = (self.selection, self.place(event.position)) {
+                self.selection = Some((from, to));
+                cx.notify();
+            }
+        } else if let Some(&button) = self.buttons.last() {
+            let action = Action::Move(Some(button));
+            self.tell(action, event.position, event.modifiers);
+        } else if inside && self.is_programs(event.modifiers) {
+            self.tell(Action::Move(None), event.position, event.modifiers);
         }
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        match self.selection {
-            // a click selects nothing
-            Some((from, to)) if from == to => self.selection = None,
-            _ => {
-                if let Some(text) = self.selected() {
-                    cx.write_to_primary(ClipboardItem::new_string(text));
+    fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let released = button(event.button);
+        if let Some(at) = self.buttons.iter().position(|&b| b == released) {
+            self.buttons.remove(at);
+            self.tell(Action::Release(released), event.position, event.modifiers);
+        } else if self.selecting && released == Button::Left {
+            self.selecting = false;
+            match self.selection {
+                // a click selects nothing
+                Some((from, to)) if from == to => self.selection = None,
+                _ => {
+                    if let Some(text) = self.selected() {
+                        cx.write_to_primary(ClipboardItem::new_string(text));
+                    }
                 }
             }
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some((metrics, _)) = self.metrics else {
             return;
         };
-        // GPUI has already made three lines of one step of a wheel
-        let lines = match event.delta {
-            ScrollDelta::Lines(delta) => -f64::from(delta.y),
-            ScrollDelta::Pixels(delta) => -f64::from(delta.y / metrics.cell.height),
+        let (mut across, mut down) = match event.delta {
+            ScrollDelta::Lines(delta) => (-f64::from(delta.x), -f64::from(delta.y)),
+            ScrollDelta::Pixels(delta) => (
+                -f64::from(delta.x / metrics.cell.width),
+                -f64::from(delta.y / metrics.cell.height),
+            ),
         };
+        if event.modifiers.shift {
+            // GPUI turns the wheel sideways with Shift, which here means
+            // that the program is not to get it
+            (across, down) = (0., across + down);
+        }
+        if self.is_programs(event.modifiers) {
+            let steps = |rest: &mut f64, moved: f64, back: Button, on: Button| {
+                let count = whole_lines(rest, moved / LINES_OF_A_STEP);
+                let button = if count < 0 { back } else { on };
+                (button, count.unsigned_abs())
+            };
+            let (mut x, mut y) = self.unsent;
+            let turned = [
+                steps(&mut y, down, Button::WheelUp, Button::WheelDown),
+                steps(&mut x, across, Button::WheelLeft, Button::WheelRight),
+            ];
+            self.unsent = (x, y);
+            for (button, count) in turned {
+                for _ in 0..count {
+                    self.tell(Action::Press(button), event.position, event.modifiers);
+                }
+            }
+            return;
+        }
         let (modes, alternate) = {
             let terminal = self.session.terminal.lock();
             (terminal.modes(), terminal.is_alternate())
         };
         if alternate {
             // a full screen program has no history: it gets the arrows
-            if modes.alternate_scroll && modes.mouse == Mouse::Off {
-                let count = whole_lines(&mut self.unsent, lines);
+            if modes.alternate_scroll && !event.modifiers.shift {
+                let count = whole_lines(&mut self.unsent.1, down);
                 let key = if count < 0 { Key::Up } else { Key::Down };
                 let arrow = keys::encode(&KeyEvent::new(key, Modifiers::NONE), modes);
                 self.session.write(arrow.repeat(count.unsigned_abs()));
             }
-        } else if self.scroll_by(lines) {
+        } else if self.scroll_by(down) {
             cx.notify();
         }
+    }
+}
+
+/// GPUI makes so many lines of one step of the wheel, and moves as much more
+/// for a finger. A program counts steps by itself.
+const LINES_OF_A_STEP: f64 = 3.;
+
+fn button(button: MouseButton) -> Button {
+    match button {
+        MouseButton::Left => Button::Left,
+        MouseButton::Middle => Button::Middle,
+        MouseButton::Right => Button::Right,
+        MouseButton::Navigate(NavigationDirection::Back) => Button::Back,
+        MouseButton::Navigate(NavigationDirection::Forward) => Button::Forward,
     }
 }
 
@@ -392,6 +509,23 @@ fn whole_lines(rest: &mut f64, moved: f64) -> isize {
 fn strength(after: Duration) -> f32 {
     let fading = after.saturating_sub(SIGN_STAYS);
     1. - (fading.as_secs_f32() / SIGN_FADES.as_secs_f32()).min(1.)
+}
+
+/// Elements hear only of a mouse that is over them, and what was begun with a
+/// button down must be ended wherever the mouse is.
+fn listen(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Window) {
+    let (moved, released) = (view.clone(), view.clone());
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase == DispatchPhase::Bubble {
+            let inside = bounds.contains(&event.position);
+            moved.update(cx, |view, cx| view.mouse_move(event, inside, cx));
+        }
+    });
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if phase == DispatchPhase::Bubble {
+            released.update(cx, |view, cx| view.mouse_up(event, cx));
+        }
+    });
 }
 
 /// Draws once more with the next frame.
@@ -419,15 +553,7 @@ impl Render for TerminalView {
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_scroll(cx.listener(Self::wheel))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|view, _: &MouseDownEvent, _, cx| {
-                    view.paste_from(cx.read_from_primary(), cx);
-                }),
-            )
+            .on_any_mouse_down(cx.listener(Self::mouse_down))
             .child(
                 canvas(
                     move |bounds, window, cx| {
@@ -440,6 +566,7 @@ impl Render for TerminalView {
                         let handler = ElementInputHandler::new(bounds, drawn.clone());
                         window.handle_input(&focus, handler, cx);
                         painter.borrow().paint(&frame, &pictures, bounds, window);
+                        listen(&drawn, bounds, window);
                         drawn.update(cx, |view, _| {
                             if let Some(frames) = &mut view.frames {
                                 frames.add(started);
