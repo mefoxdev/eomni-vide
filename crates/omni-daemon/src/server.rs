@@ -5,7 +5,7 @@ use crate::place::{self, Place};
 use crate::pty::terminal_of;
 use crate::session::Session;
 use omni_proto::frame::{self, CONTROL, MAX_PAYLOAD};
-use omni_proto::{Action, Frame, Kind, Message, Opener, VERSION};
+use omni_proto::{Action, Arrangement, Frame, Kind, Message, Opener, Reach, VERSION};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -15,7 +15,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -61,6 +61,8 @@ fn run(directory: &Path) -> io::Result<bool> {
 
 pub struct Daemon {
     state: Mutex<State>,
+    /// Counts what is typed, in any session.
+    typed: AtomicU64,
     idle: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -76,6 +78,8 @@ struct State {
 
 /// Nobody comes for more.
 const MAX_LAYOUTS: usize = 64;
+/// Wishes for panes that omni has not heard yet. A program can have many.
+const MAX_WISHES: usize = 16;
 
 impl Daemon {
     /// `idle` is called when the last session has ended and the last client
@@ -83,6 +87,7 @@ impl Daemon {
     pub fn new(idle: impl Fn() + Send + Sync + 'static) -> Arc<Daemon> {
         Arc::new(Daemon {
             state: Mutex::default(),
+            typed: AtomicU64::new(0),
             idle: Box::new(idle),
         })
     }
@@ -149,6 +154,43 @@ impl Daemon {
             seen.push(session);
         }
         false
+    }
+
+    /// Tells the omni that shows this terminal that more of them are wanted
+    /// beside it. Several may show it: then it is the one typed in last.
+    fn want_panes(&self, terminal: Option<u64>, arrangement: Arrangement) -> Result<Reach, String> {
+        let (session, clients) = {
+            let state = self.state.lock();
+            let mut sessions = state.sessions.values();
+            let Some(session) = sessions.find(|session| session.is_terminal(terminal)) else {
+                return Ok(Reach::Outside);
+            };
+            (session.number, state.clients.clone())
+        };
+        let shown = clients.iter().filter_map(|client| {
+            let streams = client.streams.lock();
+            let own = streams.values().filter(|s| s.session.number == session);
+            let typed = own
+                .map(|stream| stream.typed.load(Ordering::Relaxed))
+                .max()?;
+            let serves = client.serves.load(Ordering::Relaxed);
+            serves.then_some((typed, client))
+        });
+        let Some((_, client)) = shown.max_by_key(|(typed, _)| *typed) else {
+            return Ok(Reach::Unseen);
+        };
+        let mut messages = client.messages.lock();
+        let is_wish = |message: &&Message| matches!(message, Message::Pane { .. });
+        if messages.iter().filter(is_wish).count() >= MAX_WISHES {
+            return Err("omni does not answer".into());
+        }
+        messages.push_back(Message::Pane {
+            session,
+            arrangement,
+        });
+        drop(messages);
+        client.wake.raise();
+        Ok(Reach::Told)
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
@@ -221,6 +263,7 @@ impl Daemon {
                     input,
                     nested,
                     credit: AtomicI64::new(0),
+                    typed: AtomicU64::new(0),
                 };
                 streams.insert(stream, Arc::new(stream_of));
                 drop(streams);
@@ -237,6 +280,14 @@ impl Daemon {
             }
             Action::SessionWatch => {
                 client.watches.store(true, Ordering::Relaxed);
+                Ok(Value::Null)
+            }
+            Action::PaneOpen { arrangement } => {
+                let reach = self.want_panes(client.terminal, arrangement)?;
+                Ok(json!({ "reach": reach }))
+            }
+            Action::PaneServe => {
+                client.serves.store(true, Ordering::Relaxed);
                 Ok(Value::Null)
             }
             Action::LayoutSave { app, layout } => {
@@ -261,6 +312,8 @@ struct Client {
     /// The terminal it runs in.
     terminal: Option<u64>,
     watches: AtomicBool,
+    /// It can open panes.
+    serves: AtomicBool,
     /// The list has changed, and it was not told of it yet.
     changed: AtomicBool,
     layout: Mutex<Option<(String, Value)>>,
@@ -277,6 +330,8 @@ struct Stream {
     nested: bool,
     /// Bytes the client is ready for.
     credit: AtomicI64,
+    /// When something was typed in it last, by the count of the daemon.
+    typed: AtomicU64,
 }
 
 const LAST_WORDS: Duration = Duration::from_secs(1);
@@ -287,6 +342,7 @@ impl Client {
             who,
             terminal,
             watches: AtomicBool::new(false),
+            serves: AtomicBool::new(false),
             changed: AtomicBool::new(false),
             layout: Mutex::default(),
             messages: Mutex::default(),
@@ -358,7 +414,11 @@ impl Client {
                 continue;
             };
             match frame.kind {
-                Kind::Data if stream.input => stream.session.type_in(frame.payload),
+                Kind::Data if stream.input => {
+                    let count = daemon.typed.fetch_add(1, Ordering::Relaxed) + 1;
+                    stream.typed.store(count, Ordering::Relaxed);
+                    stream.session.type_in(frame.payload);
+                }
                 Kind::Credit => {
                     let more = frame.payload.try_into().map(u32::from_le_bytes);
                     let more = more.map_err(|_| invalid("a credit is a number"))?;

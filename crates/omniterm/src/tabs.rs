@@ -748,6 +748,7 @@ mod tests {
             title: String::new(),
             program: "sh".into(),
             running: None,
+            directory: None,
         };
         let layout = |sessions: &[u64]| Layout {
             sessions: sessions.into(),

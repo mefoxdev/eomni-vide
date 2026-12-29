@@ -4,7 +4,9 @@ use crate::place;
 use crate::server::{invalid, receive, send};
 use crate::session::{colors, terminal_size};
 use omni_proto::frame::{self, MAX_PAYLOAD};
-use omni_proto::{Action, Frame, Kind, Message, Open, SessionInfo, Size, Theme, VERSION};
+use omni_proto::{
+    Action, Arrangement, Frame, Kind, Message, Open, SessionInfo, Size, Theme, VERSION,
+};
 use omni_term::terminal::{Event, Terminal};
 use parking_lot::{Mutex, MutexGuard};
 use serde_json::Value;
@@ -71,6 +73,11 @@ pub fn join() -> io::Result<Arc<Link>> {
     Link::open(&place::directory()?, daemon)
 }
 
+/// Connects to the daemon of this user, if there is one.
+pub fn meet() -> io::Result<Arc<Link>> {
+    Link::new(place::connect(&place::directory()?)?)
+}
+
 /// A session on this machine as one would start it by hand: with the variables
 /// and the directory of the one who asks. `program`: instead of the shell.
 pub fn request(
@@ -122,12 +129,16 @@ pub struct Link {
 }
 
 type Answer = Result<Value, String>;
+/// The session beside which panes are wanted, and which.
+pub type Wish = (u64, Arrangement);
 
 /// Whom to give what comes. Nobody waits any more after the end.
 #[derive(Default)]
 struct Waiting {
     /// Hears that the list of sessions has changed.
     watcher: Option<async_channel::Sender<()>>,
+    /// Hears that panes are wanted.
+    opener: Option<async_channel::Sender<Wish>>,
     answers: HashMap<u64, async_channel::Sender<Answer>>,
     streams: HashMap<u32, mpsc::Sender<Frame>>,
     is_over: bool,
@@ -202,6 +213,15 @@ impl Link {
                 }
                 return Ok(());
             }
+            Message::Pane {
+                session,
+                arrangement,
+            } => {
+                if let Some(opener) = &waiting.opener {
+                    _ = opener.try_send((session, arrangement));
+                }
+                return Ok(());
+            }
             _ => return Err(invalid("the daemon may only answer")),
         };
         if let Some(asked) = waiting.answers.remove(&id) {
@@ -247,6 +267,15 @@ impl Link {
         self.waiting.lock().watcher = Some(tell);
         self.ask(&Action::SessionWatch);
         changed
+    }
+
+    /// Has a word whenever panes are wanted beside a session that is shown
+    /// here. An error: the daemon is of an older build and knows no panes.
+    pub async fn serve_panes(&self) -> Result<async_channel::Receiver<Wish>, String> {
+        let (tell, wishes) = async_channel::bounded(PENDING_EVENTS);
+        self.waiting.lock().opener = Some(tell);
+        said(self.ask(&Action::PaneServe).recv().await)?;
+        Ok(wishes)
     }
 
     /// Keeps the order of the tabs for the next window of the app.

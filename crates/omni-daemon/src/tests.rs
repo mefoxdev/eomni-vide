@@ -2,7 +2,7 @@
 
 use crate::client::{Link, Session};
 use crate::server::{Daemon, receive, send};
-use omni_proto::{Action, Message, Open, Size, Theme, VERSION};
+use omni_proto::{Action, Arrangement, Message, Open, Reach, Size, Theme, VERSION};
 use serde_json::json;
 use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
@@ -392,18 +392,68 @@ fn who_watches_hears_of_every_change() {
     });
 }
 
+/// A client that runs in this session.
+fn inside(daemon: &Arc<Daemon>, number: u64) -> Arc<Link> {
+    let (here, there) = UnixStream::pair().unwrap();
+    let terminal = daemon.session(number).unwrap().terminal_number();
+    daemon.serve_from(there, Some(terminal));
+    Link::new(here).unwrap()
+}
+
+/// Who asks for panes says only which, and the daemon finds out the rest.
+#[test]
+fn panes_are_wanted_from_the_omni_that_shows_the_terminal() {
+    let daemon = daemon();
+    let want = |link: &Link, arrangement| -> Reach {
+        let asked = link.ask(&Action::PaneOpen { arrangement });
+        let mut answer = finish(asked.recv()).unwrap().unwrap();
+        serde_json::from_value(answer["reach"].take()).unwrap()
+    };
+    let (first, second) = (link(&daemon), link(&daemon));
+    let numbers = [(); 2].map(|()| start(&first, "read x; exec sleep 20"));
+    let shell = inside(&daemon, numbers[0]);
+    // nobody shows it, a window without panes shows it, and at last omni does
+    assert_eq!(want(&shell, Arrangement::One), Reach::Unseen);
+    let plain = link(&daemon);
+    let _window = Session::attach(&plain, numbers[0], theme(), false);
+    let shown = [&first, &second].map(|link| Session::attach(link, numbers[0], theme(), true));
+    finish(second.sessions()).unwrap();
+    assert_eq!(want(&shell, Arrangement::One), Reach::Unseen);
+    let wishes = [&first, &second].map(|link| finish(link.serve_panes()).unwrap());
+
+    // of two it is the one a person has typed in
+    for (typed, wishes) in shown.iter().zip(&wishes) {
+        typed.write(b"x");
+        wait("what was typed", || {
+            want(&shell, Arrangement::VDouble) == Reach::Told && wishes.try_recv().is_ok()
+        });
+    }
+    assert_eq!(want(&shell, Arrangement::HDouble), Reach::Told);
+    wait("the last wish", || {
+        wishes[1].try_recv() == Ok((numbers[0], Arrangement::HDouble))
+    });
+
+    // elsewhere the wish means nothing
+    assert_eq!(want(&first, Arrangement::One), Reach::Outside);
+    let other = inside(&daemon, numbers[1]);
+    assert_eq!(want(&other, Arrangement::One), Reach::Unseen);
+    // a program that asks without end is refused, and omni is not drowned
+    let many = (0..5000).map(|_| {
+        shell.ask(&Action::PaneOpen {
+            arrangement: Arrangement::One,
+        })
+    });
+    let answers: Vec<_> = many.collect();
+    assert!(answers.iter().all(|answer| finish(answer.recv()).is_ok()));
+    assert!(finish(second.sessions()).is_ok());
+}
+
 #[test]
 fn a_session_never_shows_itself() {
     let daemon = daemon();
     let outside = link(&daemon);
     let numbers = [(); 3].map(|()| start(&outside, "exec sleep 20"));
-    // a client that runs in the session of this number
-    let inside = |number| {
-        let (here, there) = UnixStream::pair().unwrap();
-        let terminal = daemon.session(number).unwrap().terminal_number();
-        daemon.serve_from(there, Some(terminal));
-        Link::new(here).unwrap()
-    };
+    let inside = |number| inside(&daemon, number);
     let [a, b, c] = numbers;
     let (in_a, in_b, in_c) = (inside(a), inside(b), inside(c));
     let shows = |link: &Arc<Link>, number, nested| {

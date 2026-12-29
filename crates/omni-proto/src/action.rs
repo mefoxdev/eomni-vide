@@ -48,6 +48,15 @@ pub enum Action {
     /// From now on the client is told when the list of sessions has changed.
     #[serde(rename = "session.watch")]
     SessionWatch,
+    /// Asks the omni that shows the terminal of the one who asks to open more
+    /// of them beside it. Gives `reach`: a [`Reach`]. There is no place for a
+    /// program or for text on purpose: it is always the shell of the person.
+    #[serde(rename = "pane.open")]
+    PaneOpen { arrangement: Arrangement },
+    /// The client can open panes: from now on it is told when one is wanted
+    /// beside a terminal it shows.
+    #[serde(rename = "pane.serve")]
+    PaneServe,
     /// Keeps the order of the tabs of a window. What a tab is, a terminal or
     /// something else, is the business of the app: the daemon only keeps it.
     #[serde(rename = "layout.save")]
@@ -75,6 +84,29 @@ pub struct Open {
     /// Where it starts. None: at home.
     #[serde(default)]
     pub directory: Option<String>,
+}
+
+/// The terminals that `pane.open` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arrangement {
+    One,
+    /// Two, one over the other.
+    VDouble,
+    /// Two, one beside the other.
+    HDouble,
+}
+
+/// How far the wish of `pane.open` has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// An omni that shows this terminal was told of it.
+    Told,
+    /// It is a session of the daemon, but no omni shows it now.
+    Unseen,
+    /// Whoever asks runs in no session of this daemon.
+    Outside,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +150,9 @@ pub struct SessionInfo {
     pub program: String,
     /// What would be lost with the session. None: a shell that waits.
     pub running: Option<String>,
+    /// Where its program is now, if that can be told.
+    #[serde(default)]
+    pub directory: Option<String>,
 }
 
 impl Action {
@@ -136,7 +171,8 @@ impl Action {
             Action::SessionResize { .. } => Risk::Change,
             // what runs in it is lost
             Action::SessionClose { .. } => Risk::Danger,
-            Action::SessionWatch => Risk::Look,
+            Action::SessionWatch | Action::PaneServe => Risk::Look,
+            Action::PaneOpen { .. } => Risk::Change,
             Action::LayoutSave { .. } | Action::LayoutTake { .. } => Risk::Change,
         }
     }
@@ -185,6 +221,12 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Action::SessionList).unwrap(),
             json!({"name": "session.list"})
+        );
+        let two = json!({"name": "pane.open", "arrangement": "vdouble"});
+        let arrangement = Arrangement::VDouble;
+        assert_eq!(
+            serde_json::to_value(Action::PaneOpen { arrangement }).unwrap(),
+            two
         );
     }
 }

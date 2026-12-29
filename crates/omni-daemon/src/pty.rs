@@ -11,6 +11,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -110,6 +111,12 @@ impl Pty {
 
     pub fn number(&self) -> u64 {
         self.number
+    }
+
+    /// Where the program is now.
+    pub fn directory(&self) -> Option<PathBuf> {
+        let process = self.pid.as_raw_nonzero();
+        std::fs::read_link(format!("/proc/{process}/cwd")).ok()
     }
 
     /// Asks the program to leave, and makes it if it does not.

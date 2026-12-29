@@ -1,6 +1,6 @@
 //! Messages of the control stream, one JSON object in a frame.
 
-use crate::action::Action;
+use crate::action::{Action, Arrangement};
 use crate::frame::{CONTROL, Frame, Kind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,6 +33,12 @@ pub enum Message {
     /// To those who watch: the list of sessions has changed. Many changes make
     /// one message.
     Changed,
+    /// To the omni that serves panes: somebody in this session, which it shows,
+    /// wants more terminals beside it.
+    Pane {
+        session: u64,
+        arrangement: Arrangement,
+    },
 }
 
 impl Message {

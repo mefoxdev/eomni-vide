@@ -225,6 +225,8 @@ impl Session {
             } else {
                 shell_runs()
             },
+            // what is not UTF-8 cannot go through JSON
+            directory: self.pty.directory().and_then(|d| Some(d.to_str()?.into())),
         }
     }
 }
