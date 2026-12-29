@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// What the agent is called. It is written here and nowhere else.
-pub const AGENT: &str = "Videops";
+/// What the agent is called. It is written here and nowhere else: `find` is a
+/// program of Unix, and no command of omni has this name.
+pub const AGENT: &str = "Find";
 
 pub enum Page {
     /// The place of the agent. It can be left out.
