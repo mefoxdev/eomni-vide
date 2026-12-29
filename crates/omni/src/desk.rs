@@ -794,7 +794,7 @@ mod tests {
     use omni_daemon::server::Daemon;
     use omni_tui::input::{Decoder, Event};
     use std::os::unix::net::UnixStream;
-    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 
     /// The rule: what omni can do does not depend on the terminal. Everything
     /// is in the menu, and an old terminal can tell every key of it.
@@ -843,6 +843,23 @@ mod tests {
         }
         assert!(old("\x1b[5;5~").is(Modifiers::CONTROL, Key::PageUp));
         assert!(old("\x1b[6;5~").is(Modifiers::CONTROL, Key::PageDown));
+    }
+
+    /// A test that waits for a daemon must fail when no answer comes, and not
+    /// hang.
+    fn within_a_minute(test: fn()) {
+        let (tell, done) = channel();
+        let thread = std::thread::spawn(move || {
+            test();
+            _ = tell.send(());
+        });
+        match done.recv_timeout(Duration::from_secs(60)) {
+            Err(RecvTimeoutError::Timeout) => panic!("it took longer than a minute"),
+            // it may have failed by itself: so does the test
+            _ => thread
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        }
     }
 
     /// A desk with a daemon of its own.
@@ -908,76 +925,80 @@ mod tests {
 
     #[test]
     fn tabs_of_every_kind_are_closed_moved_and_found_again() {
-        let mut room = enter(&Daemon::new(|| {}));
-        assert_eq!(room.titles(), PINNED);
-        room.press(Key::Char('n'));
-        room.desk.run(Command::Open);
-        let [a, b] = [1, 2].map(|session| Saved::Terminal { session });
-        assert_eq!(room.titles()[2..], [a.clone(), b.clone()]);
-        // the second one goes before the first, and cannot pass the pinned
-        for _ in 0..3 {
-            room.press(MENU);
-            room.press(Key::Char('j'));
-        }
-        assert_eq!(room.titles()[2..], [b.clone(), a.clone()]);
-        assert_eq!(room.desk.active().unwrap().saved(), b);
-
-        // another omni finds them as they were, once this one has gone
-        let daemon = room.daemon.clone();
-        assert_eq!(enter(&daemon).titles(), PINNED);
-        drop(room);
-        let begun = Instant::now();
-        let mut room = loop {
-            let room = enter(&daemon);
-            if room.titles().len() == 4 {
-                break room;
+        within_a_minute(|| {
+            let mut room = enter(&Daemon::new(|| {}));
+            assert_eq!(room.titles(), PINNED);
+            room.press(Key::Char('n'));
+            room.desk.run(Command::Open);
+            let [a, b] = [1, 2].map(|session| Saved::Terminal { session });
+            assert_eq!(room.titles()[2..], [a.clone(), b.clone()]);
+            // the second one goes before the first, and cannot pass the pinned
+            for _ in 0..3 {
+                room.press(MENU);
+                room.press(Key::Char('j'));
             }
-            assert!(begun.elapsed() < Duration::from_secs(20));
-            drop(room);
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert_eq!(room.titles()[2..], [b.clone(), a.clone()]);
-        assert_eq!(room.desk.active().unwrap().saved(), b);
+            assert_eq!(room.titles()[2..], [b.clone(), a.clone()]);
+            assert_eq!(room.desk.active().unwrap().saved(), b);
 
-        // a closed tab leaves its session, which can be opened again
-        room.desk.run(Command::Close);
-        assert_eq!(room.titles()[2..], std::slice::from_ref(&a)[..]);
-        room.desk.run(Command::List);
-        room.wait("the list", |desk| desk.sessions.len() == 2);
-        room.press(Key::End);
-        room.press(Key::Enter);
-        assert_eq!(room.titles()[2..], [a.clone(), b.clone()]);
-        // the one that is open already is only shown
-        room.desk.run(Command::List);
-        room.press(Key::Home);
-        room.press(Key::Enter);
-        assert_eq!(room.titles().len(), 4);
-        assert_eq!(room.desk.active().unwrap().saved(), a);
+            // another omni finds them as they were, once this one has gone
+            let daemon = room.daemon.clone();
+            assert_eq!(enter(&daemon).titles(), PINNED);
+            drop(room);
+            let begun = Instant::now();
+            let mut room = loop {
+                let room = enter(&daemon);
+                if room.titles().len() == 4 {
+                    break room;
+                }
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                drop(room);
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(room.titles()[2..], [b.clone(), a.clone()]);
+            assert_eq!(room.desk.active().unwrap().saved(), b);
+
+            // a closed tab leaves its session, which can be opened again
+            room.desk.run(Command::Close);
+            assert_eq!(room.titles()[2..], std::slice::from_ref(&a)[..]);
+            room.desk.run(Command::List);
+            room.wait("the list", |desk| desk.sessions.len() == 2);
+            room.press(Key::End);
+            room.press(Key::Enter);
+            assert_eq!(room.titles()[2..], [a.clone(), b.clone()]);
+            // the one that is open already is only shown
+            room.desk.run(Command::List);
+            room.press(Key::Home);
+            room.press(Key::Enter);
+            assert_eq!(room.titles().len(), 4);
+            assert_eq!(room.desk.active().unwrap().saved(), a);
+        });
     }
 
     #[test]
     fn a_session_with_something_in_it_ends_only_after_a_yes() {
-        let mut room = enter(&Daemon::new(|| {}));
-        room.desk.run(Command::Open);
-        let page = room.desk.active_terminal().unwrap();
-        page.paste("sleep 30\n");
-        room.wait("the program", |desk| {
-            let info = wait(desk.link.sessions()).unwrap();
-            info[0].running.as_deref() == Some("sleep")
+        within_a_minute(|| {
+            let mut room = enter(&Daemon::new(|| {}));
+            room.desk.run(Command::Open);
+            let page = room.desk.active_terminal().unwrap();
+            page.paste("sleep 30\n");
+            room.wait("the program", |desk| {
+                let info = wait(desk.link.sessions()).unwrap();
+                info[0].running.as_deref() == Some("sleep")
+            });
+            room.desk.run(Command::End);
+            assert!(room.desk.question.as_ref().unwrap().text.contains("sleep"));
+            // keys are for the question now, and not for the program
+            room.press(Key::Char('n'));
+            room.press(Key::Escape);
+            assert!(room.desk.question.is_none());
+            assert_eq!(room.titles().len(), 3);
+            room.desk.run(Command::End);
+            room.press(Key::Enter);
+            room.wait("the end", |desk| desk.sessions.is_empty());
+            room.wait("the tab to go", |desk| desk.strip.len() == 2);
+            room.press(Key::Char('q'));
+            assert_eq!(room.desk.take_out(), [Out::Quit]);
         });
-        room.desk.run(Command::End);
-        assert!(room.desk.question.as_ref().unwrap().text.contains("sleep"));
-        // keys are for the question now, and not for the program
-        room.press(Key::Char('n'));
-        room.press(Key::Escape);
-        assert!(room.desk.question.is_none());
-        assert_eq!(room.titles().len(), 3);
-        room.desk.run(Command::End);
-        room.press(Key::Enter);
-        room.wait("the end", |desk| desk.sessions.is_empty());
-        room.wait("the tab to go", |desk| desk.strip.len() == 2);
-        room.press(Key::Char('q'));
-        assert_eq!(room.desk.take_out(), [Out::Quit]);
     }
 
     #[test]

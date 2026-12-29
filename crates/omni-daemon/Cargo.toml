@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-channel.workspace = true
+libc.workspace = true
 omni-proto.workspace = true
 omni-term.workspace = true
 parking_lot.workspace = true

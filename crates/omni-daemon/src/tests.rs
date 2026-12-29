@@ -1,6 +1,6 @@
 //! The daemon and a window, talking through a real socket.
 
-use crate::client::{Link, Session, wait as finish};
+use crate::client::{Link, Session};
 use crate::server::{Daemon, receive, send};
 use omni_proto::{Action, Message, Open, Size, Theme, VERSION};
 use serde_json::json;
@@ -8,6 +8,8 @@ use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 const NO_LAYOUTS: [serde_json::Value; 0] = [];
@@ -31,6 +33,13 @@ fn daemon() -> Arc<Daemon> {
     Daemon::new(|| {})
 }
 
+/// The two ends of a connection. A read from this one gives up in time.
+fn pair() -> (UnixStream, UnixStream) {
+    let (here, there) = UnixStream::pair().unwrap();
+    here.set_read_timeout(Some(TIME)).unwrap();
+    (here, there)
+}
+
 fn link(daemon: &Arc<Daemon>) -> Arc<Link> {
     let (here, there) = UnixStream::pair().unwrap();
     daemon.serve(there);
@@ -50,13 +59,42 @@ fn start(link: &Link, script: &str) -> u64 {
     finish(link.start(open)).unwrap().unwrap().session
 }
 
+/// Nothing here takes so long, even on a busy machine.
+const TIME: Duration = Duration::from_secs(20);
+
+/// Does it on another thread, and does not wait for ever: a mistake must be
+/// seen as one and not as a test that hangs.
+pub fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tell, done) = channel();
+    let thread = std::thread::spawn(move || _ = tell.send(work()));
+    match done.recv_timeout(TIME) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => panic!("it took longer than {TIME:?}"),
+        // it has failed by itself: so does the test
+        Err(RecvTimeoutError::Disconnected) => match thread.join() {
+            Err(panic) => std::panic::resume_unwind(panic),
+            Ok(()) => unreachable!("it has said nothing"),
+        },
+    }
+}
+
+fn finish<T>(work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    let begun = Instant::now();
+    loop {
+        let mut context = Context::from_waker(Waker::noop());
+        match work.as_mut().poll(&mut context) {
+            Poll::Ready(done) => return done,
+            Poll::Pending => assert!(begun.elapsed() < TIME, "there was no answer"),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let begun = Instant::now();
     while !done() {
-        assert!(
-            begun.elapsed() < Duration::from_secs(20),
-            "waited for: {what}"
-        );
+        assert!(begun.elapsed() < TIME, "waited for: {what}");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -178,7 +216,7 @@ fn a_question_is_answered_once() {
 #[test]
 fn who_may_only_look_cannot_type() {
     let daemon = daemon();
-    let (mut to, there) = UnixStream::pair().unwrap();
+    let (mut to, there) = pair();
     daemon.serve(there);
     let number = start(&link(&daemon), "read x; echo got $x; read x");
     let mut from = to.try_clone().unwrap();
@@ -231,7 +269,7 @@ fn closing_ends_what_runs_and_the_last_one_out_is_noticed() {
 fn a_wrong_word_does_not_end_the_connection_and_a_wrong_version_does() {
     let daemon = daemon();
     let talk = |version| {
-        let (mut to, there) = UnixStream::pair().unwrap();
+        let (mut to, there) = pair();
         daemon.serve(there);
         let mut from = to.try_clone().unwrap();
         receive(&mut from).unwrap();
@@ -246,7 +284,7 @@ fn a_wrong_word_does_not_end_the_connection_and_a_wrong_version_does() {
         answers
     };
     // it asks, says that this was all, and waits
-    let (mut to, there) = UnixStream::pair().unwrap();
+    let (mut to, there) = pair();
     daemon.serve(there);
     send(&mut to, &Message::Hello { version: VERSION }).unwrap();
     send(&mut to, &Message::request(7, &Action::SessionList).unwrap()).unwrap();

@@ -63,11 +63,12 @@ impl Pty {
             .env("TERM_PROGRAM", "omniterm")
             .env_remove("COLUMNS")
             .env_remove("LINES");
-        // SAFETY: between fork and exec only two system calls are made, and
-        // neither allocates nor takes a lock.
+        // SAFETY: between fork and exec only calls are made that POSIX allows
+        // there, and none allocates or takes a lock.
         #[expect(unsafe_code, reason = "a session can only be begun after the fork")]
         unsafe {
             command.pre_exec(|| {
+                usual_signals()?;
                 rustix::process::setsid()?;
                 rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
                 Ok(())
@@ -148,6 +149,30 @@ impl Drop for Pty {
 
 fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
     child.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Gives every signal its usual effect. One that is ignored or blocked stays
+/// so for the program that is started, and a daemon started by a script with
+/// `&` ignores Ctrl+C: bash would then start programs it cannot stop.
+///
+/// Called between fork and exec: only what POSIX allows there.
+fn usual_signals() -> io::Result<()> {
+    // SAFETY: the set is made by `sigemptyset` before it is read, and no
+    // handler is put in place.
+    #[expect(unsafe_code, reason = "no safe crate does this after a fork")]
+    unsafe {
+        for signal in 1..=libc::SIGRTMAX() {
+            // KILL and STOP cannot be changed, and need not be
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        let mut none = std::mem::MaybeUninit::uninit();
+        if libc::sigemptyset(none.as_mut_ptr()) != 0
+            || libc::sigprocmask(libc::SIG_SETMASK, none.as_ptr(), std::ptr::null_mut()) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// To the program and what it has started in its group. False: it has left,
@@ -262,6 +287,9 @@ impl Write for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::within;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
 
     const SIZE: Size = Size {
         columns: 91,
@@ -277,20 +305,34 @@ mod tests {
     }
 
     fn all(pty: &Pty) -> String {
-        let mut out = vec![];
-        pty.reader().unwrap().read_to_end(&mut out).unwrap();
-        String::from_utf8(out).unwrap()
+        rest(pty.reader().unwrap())
     }
 
-    /// A line may come in parts.
-    fn until_ready(reader: &mut impl Read) {
-        let mut line = vec![];
-        while !line.ends_with(b"\r\n") {
-            let mut byte = [0];
-            reader.read_exact(&mut byte).unwrap();
-            line.extend(byte);
-        }
-        assert_eq!(line, b"ready\r\n");
+    fn rest(mut reader: impl Read + Send + 'static) -> String {
+        within(move || {
+            let mut out = vec![];
+            reader.read_to_end(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        })
+    }
+
+    /// Reads up to the line `ready`, which may come in parts.
+    fn until_ready<R: Read + Send + 'static>(mut reader: R) -> R {
+        within(move || {
+            let mut line = vec![];
+            while !line.ends_with(b"\r\n") {
+                let mut byte = [0];
+                reader.read_exact(&mut byte).unwrap();
+                line.extend(byte);
+            }
+            assert_eq!(line, b"ready\r\n");
+            reader
+        })
+    }
+
+    fn status(pty: &Pty) -> ExitStatus {
+        let child = pty.child.clone();
+        within(move || lock(&child).wait().unwrap())
     }
 
     #[test]
@@ -299,14 +341,13 @@ mod tests {
         let out = all(&pty);
         assert!(out.starts_with("33 91\r\n/dev/pts/"), "{out:?}");
         assert!(out.ends_with("xterm-256color\r\n"), "{out:?}");
-        assert_eq!(lock(&pty.child).wait().unwrap().code(), Some(3));
+        assert_eq!(status(&pty).code(), Some(3));
     }
 
     #[test]
     fn a_process_is_found_in_its_terminal() {
         let pty = shell("echo ready; exec sleep 5");
-        let mut reader = pty.reader().unwrap();
-        until_ready(&mut reader);
+        until_ready(pty.reader().unwrap());
         let pid = pty.pid.as_raw_nonzero().get();
         assert_eq!(terminal_of(pid), Some(pty.number()));
         assert_eq!(terminal_of(1), None);
@@ -326,31 +367,68 @@ mod tests {
     #[test]
     fn control_c_reaches_the_program() {
         let pty = shell("trap 'echo caught; exit 0' INT; echo ready; while :; do sleep 0.05; done");
-        let mut reader = pty.reader().unwrap();
-        until_ready(&mut reader);
+        let reader = until_ready(pty.reader().unwrap());
         pty.writer().unwrap().write_all(b"\x03").unwrap();
-        assert!(all(&pty).contains("caught"));
-        assert!(lock(&pty.child).wait().unwrap().success());
+        assert!(rest(reader).contains("caught"));
+        assert!(status(&pty).success());
+    }
+
+    #[test]
+    fn a_program_does_not_inherit_what_the_daemon_ignores() {
+        let command = |script: &str| {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            // SAFETY: only calls that are allowed between fork and exec.
+            #[expect(unsafe_code)]
+            unsafe {
+                // runs before what `Pty::open` adds, as if it had been so
+                // since the daemon was started: `omniterm &` in a script
+                command.pre_exec(|| {
+                    let mut all = std::mem::zeroed();
+                    libc::sigfillset(&mut all);
+                    libc::sigprocmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+                    for signal in 1..=libc::SIGRTMAX() {
+                        libc::signal(signal, libc::SIG_IGN);
+                    }
+                    Ok(())
+                });
+            }
+            command
+        };
+        let script = "exec grep -E '^Sig(Ign|Blk)' /proc/self/status";
+        let pty = Pty::open(command(script), SIZE).unwrap();
+        let none = "0".repeat(16);
+        let expected = format!("SigBlk:\t{none}\r\nSigIgn:\t{none}\r\n");
+        assert_eq!(all(&pty).replace("        ", "\t"), expected);
+
+        // Ctrl+C ends a program that does nothing about it. It must run
+        // already: a shell that is just about to start it would put the signal
+        // off until the program ends
+        let pty = Pty::open(command("exec sleep 30"), SIZE).unwrap();
+        let name = format!("/proc/{}/comm", pty.pid.as_raw_nonzero());
+        let begun = std::time::Instant::now();
+        while std::fs::read_to_string(&name).unwrap() != "sleep\n" {
+            assert!(begun.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+        pty.writer().unwrap().write_all(b"\x03").unwrap();
+        assert_eq!(status(&pty).signal(), Some(libc::SIGINT));
     }
 
     #[test]
     fn a_closed_terminal_ends_its_programs() {
         let pty = shell("echo ready; exec sleep 100");
-        let mut reader = pty.reader().unwrap();
-        let mut buffer = [0; 64];
-        until_ready(&mut reader);
+        let reader = until_ready(pty.reader().unwrap());
         drop(pty);
-        assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+        assert_eq!(rest(reader), "");
     }
 
     #[test]
     fn a_program_that_will_not_leave_is_made_to() {
         let pty = shell("trap '' HUP; echo ready; while :; do sleep 0.05; done");
-        let mut reader = pty.reader().unwrap();
-        let mut buffer = [0; 64];
-        until_ready(&mut reader);
+        let reader = until_ready(pty.reader().unwrap());
         pty.hang_up();
-        assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+        assert_eq!(rest(reader), "");
     }
 
     #[test]

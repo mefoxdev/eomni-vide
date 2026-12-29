@@ -21,6 +21,7 @@ omni-proto = { path = "crates/omni-proto" }
 omni-term = { path = "crates/omni-term" }
 omni-tui = { path = "crates/omni-tui" }
 async-channel = "2"
+libc = "0.2"
 image = { version = "0.25", default-features = false }
 parking_lot = "0.12"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
