@@ -24,18 +24,52 @@
 | [docs/architecture.md](docs/architecture.md) | Устройство, границы доверия, решения и открытые вопросы |
 | [docs/research](docs/research) | Исследования с источниками |
 | [install.sh](install.sh) | Установка и удаление |
+| [dist.sh](dist.sh) | Сборка архивов для выпуска, её же запускает GitHub Actions |
 
 ## Установка
 
-Нужны Linux, последний стабильный Rust, компилятор C, `pkg-config` и заголовки fontconfig, wayland и libxkbcommon. Окно проверено с Vulkan на видеокарте AMD.
+Linux на x86_64, sudo не нужен:
 
 ```sh
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/mefoxdev/eomni-vide/main/install.sh | sh
 ```
 
-Программы соберутся и встанут в `~/.local/bin`, sudo не нужен. Другую папку задаёт `--prefix`. Обновить — та же команда, удалить — `./install.sh --remove`. Чужие файлы установка и удаление не трогают. Команда `term` появится, только если такой ещё нет.
+Если нет curl:
 
-Агент ставится отдельно, командой `omni install find`. Сборок пока нет, и команда об этом скажет.
+```sh
+wget -qO- https://raw.githubusercontent.com/mefoxdev/eomni-vide/main/install.sh | sh
+```
+
+Скрипт скачает последний [выпуск](https://github.com/mefoxdev/eomni-vide/releases), сверит контрольную сумму и поставит `omni`, `omniterm` и `term` в `~/.local/bin`. Та же команда обновляет. Чужие файлы и настройки оболочки он не трогает, а `term` добавляет, только если такой команды ещё нет.
+
+Ключи пишут после `sh -s --`, например для сервера, где окно не нужно:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mefoxdev/eomni-vide/main/install.sh | sh -s -- --only-omni
+```
+
+| Ключ | Переменная | Что делает |
+|---|---|---|
+| `--only-omni` | | Только omni, без терминала omniterm |
+| `--version 0.1.0` | `OMNI_VERSION` | Ставит этот выпуск, а не последний |
+| `--prefix ПАПКА` | `OMNI_PREFIX` | Ставит в `ПАПКА/bin` вместо `~/.local/bin` |
+| `--remove` | | Удаляет установленное |
+
+**Что нужно системе.** omni работает в любом Linux на x86_64. omniterm нужны Wayland, видеокарта с Vulkan, glibc 2.28 или новее, libxkbcommon и fontconfig.
+
+**Чему вы доверяете.** Контрольная сумма лежит в том же выпуске, что и программы. Она защищает от порчи при скачивании, но не от того, кто подменит весь выпуск. Подписи у выпусков пока нет.
+
+Агент ставится отдельно, командой `omni install find`. Его сборок пока нет, и команда об этом скажет.
+
+### Из исходников
+
+Нужны последний стабильный Rust, компиляторы C и C++, `pkg-config` и заголовки fontconfig, wayland и libxkbcommon. Ключи и правила те же.
+
+```sh
+git clone https://github.com/mefoxdev/eomni-vide
+cd eomni-vide
+./install.sh --source
+```
 
 ## Использование
 
