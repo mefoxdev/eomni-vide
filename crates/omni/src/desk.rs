@@ -51,8 +51,11 @@ pub struct Desk {
     /// is in it.
     pub strip: Strip<Panes<Page>>,
     /// The agent has the keys, and not the tab. Tabs come and go beside it and
-    /// do not change this.
+    /// do not change this. In a window that is too narrow for both, who is
+    /// seen has them: ask [`Desk::is_in_agent`].
     in_agent: bool,
+    /// In such a window the tab was opened over the agent.
+    is_open: bool,
     /// The width of the agent is to be written to the file at this time.
     save_width: Option<Instant>,
     pub sessions: Vec<SessionInfo>,
@@ -155,6 +158,8 @@ pub enum Target {
     Agent,
     /// The line at the agent.
     AgentBorder,
+    /// The words that show the other of the two in a narrow window.
+    Swap,
 }
 
 pub struct Question {
@@ -217,7 +222,7 @@ impl Command {
 
     pub fn name(self) -> String {
         let name = match self {
-            Command::Agent => return format!("Перейти в {AGENT} и обратно"),
+            Command::Agent => return format!("Перейти в {AGENT}"),
             Command::ShowAgent => return format!("Показать или скрыть {AGENT}"),
             Command::Open => "Новая сессия в своей вкладке",
             Command::Term(Arrangement::One) => "Терминал рядом",
@@ -345,6 +350,7 @@ impl Desk {
             tools,
             strip: Strip::new(vec![Panes::one(Page::Sessions)]),
             in_agent: false,
+            is_open: false,
             save_width: None,
             sessions: vec![],
             chosen: None,
@@ -510,7 +516,7 @@ impl Desk {
             // what a person types must not get into another program because of
             // what happens elsewhere
             let is_active = self.strip.get(tab).is_some_and(|t| t.active() == pane);
-            let has_keys = is_active && self.over.is_none() && !self.in_agent;
+            let has_keys = is_active && self.over.is_none() && !self.is_in_agent();
             self.add_panes(tab, pane, arrangement, has_keys);
         }
     }
@@ -662,12 +668,34 @@ impl Desk {
 
     /// The page that has the keys. None: the agent has them.
     pub fn active(&self) -> Option<&Page> {
-        let tab = self.tab().filter(|_| !self.in_agent)?;
+        let tab = self.tab().filter(|_| !self.is_in_agent())?;
         tab.get(tab.active())
     }
 
     pub fn is_in_agent(&self) -> bool {
-        self.in_agent
+        let is_there = match frame::is_narrow(self.around.window) {
+            true => !self.is_open,
+            false => self.in_agent,
+        };
+        is_there && self.settings.agent
+    }
+
+    /// The keys go to the agent or to the tab, and in a narrow window the place
+    /// goes with them.
+    fn give_keys(&mut self, to_agent: bool) {
+        (self.in_agent, self.is_open) = (to_agent, !to_agent);
+    }
+
+    /// In a window with no room for both: how the other of the two is called
+    /// up. Nobody should think that the terminals have gone.
+    pub fn swap_hint(&self) -> Option<String> {
+        let is_one = self.settings.agent && frame::is_narrow(self.around.window);
+        let other = if self.is_in_agent() {
+            "вкладки"
+        } else {
+            AGENT
+        };
+        is_one.then(|| format!("{} {other}", Command::Agent.hint()))
     }
 
     fn terminal(&mut self, tab: usize, pane: usize) -> Option<&mut TerminalPage> {
@@ -678,14 +706,14 @@ impl Desk {
     }
 
     pub fn active_terminal(&mut self) -> Option<&mut TerminalPage> {
-        let pane = self.tab().filter(|_| !self.in_agent)?.active();
+        let pane = self.tab().filter(|_| !self.is_in_agent())?.active();
         self.terminal(self.strip.active(), pane)
     }
 
     pub fn frame(&self) -> Frame {
         let width = self.settings.agent_width;
-        let agent = self.settings.agent.then_some((width, self.in_agent));
-        Frame::new(self.around.window, agent)
+        let agent = self.settings.agent.then_some(width);
+        Frame::new(self.around.window, agent, self.is_open)
     }
 
     /// Where each pane of the shown tab is. None of them, while the agent lies
@@ -764,7 +792,9 @@ impl Desk {
     fn show(&mut self, index: usize) {
         self.switch(|desk| {
             desk.strip.show(index);
-            desk.in_agent &= !desk.frame().is_covered();
+            if desk.frame().is_covered() {
+                desk.give_keys(false);
+            }
         });
     }
 
@@ -772,7 +802,7 @@ impl Desk {
         self.switch(|desk| {
             desk.strip.add(panes);
             desk.strip.show(desk.strip.len() - 1);
-            desk.in_agent = false;
+            desk.give_keys(false);
         });
     }
 
@@ -786,11 +816,11 @@ impl Desk {
     /// The keys go to this pane, also from the agent.
     fn choose_pane(&mut self, pane: usize) {
         let is_active = |tab: &Panes<Page>| tab.active() == pane;
-        if !self.in_agent && self.tab().is_none_or(is_active) {
+        if !self.is_in_agent() && self.tab().is_none_or(is_active) {
             return;
         }
         self.switch(|desk| {
-            desk.in_agent = false;
+            desk.give_keys(false);
             let active = desk.strip.active();
             if let Some(tab) = desk.strip.iter_mut().nth(active) {
                 tab.choose(pane);
@@ -801,7 +831,7 @@ impl Desk {
     /// The keys go to the agent, if it is shown at all, or back to the pane
     /// that had them.
     fn go_to_agent(&mut self, there: bool) {
-        self.switch(|desk| desk.in_agent = there && desk.settings.agent);
+        self.switch(|desk| desk.give_keys(there && desk.settings.agent));
     }
 
     /// The tab goes with its last pane.
@@ -821,7 +851,17 @@ impl Desk {
 
     /// The window has this size, and a cell so many pixels.
     pub fn resize(&mut self, window: Rect, cell: (u16, u16)) {
-        (self.around.window, self.around.cell) = (window, cell);
+        self.around.cell = cell;
+        let is_narrow = frame::is_narrow(window);
+        if is_narrow == frame::is_narrow(self.around.window) {
+            self.around.window = window;
+        } else {
+            // the agent takes the place, and gives it back with the keys
+            self.switch(|desk| {
+                desk.around.window = window;
+                desk.is_open = false;
+            });
+        }
         let areas = self.areas();
         let sizes: Vec<_> = areas.iter().map(|area| self.around.size(*area)).collect();
         for (pane, page) in self.visible() {
@@ -854,6 +894,14 @@ impl Desk {
                 _ => is_terminal,
             },
             _ => true,
+        }
+    }
+
+    /// The name of a command as things are now.
+    pub fn name(&self, command: Command) -> String {
+        match command {
+            Command::Agent if self.is_in_agent() => "Вернуться к вкладкам".into(),
+            _ => command.name(),
         }
     }
 
@@ -897,7 +945,7 @@ impl Desk {
                     self.out.push(Out::Copy { text, primary });
                 }
             }
-            Command::Agent => self.go_to_agent(!self.in_agent),
+            Command::Agent => self.go_to_agent(!self.is_in_agent()),
             Command::ShowAgent => self.show_or_hide_agent(),
             Command::Quit => self.out.push(Out::Quit),
         }
@@ -977,8 +1025,10 @@ impl Desk {
                 let first = panes.add(pane, way, inner, new);
                 if has_keys {
                     panes.choose(first);
-                    desk.in_agent = false;
                 }
+            }
+            if has_keys {
+                desk.give_keys(false);
             }
         });
     }
@@ -1012,13 +1062,13 @@ impl Desk {
         self.link.ask(&Ask::SessionClose { session });
     }
 
-    /// What is not seen for lack of room is shown, and not hidden.
+    /// What is only not seen for lack of room is shown, and not hidden.
     fn show_or_hide_agent(&mut self) {
         let is_seen = self.frame().agent.is_some();
         self.switch(|desk| {
             desk.settings.agent = !is_seen;
-            // in a narrow window it is seen only with the keys
-            desk.in_agent = !is_seen && desk.frame().agent.is_none();
+            desk.in_agent &= !is_seen;
+            desk.is_open = false;
         });
         if let Err(e) = self.settings.save_agent() {
             self.say(&format!("Настройка не сохранилась: {e}"));
@@ -1037,7 +1087,7 @@ impl Desk {
     /// Who is on this side of who has the keys.
     fn neighbour(&self, side: Side) -> Option<Place> {
         let (tab, frame) = (self.tab()?, self.frame());
-        if self.in_agent {
+        if self.is_in_agent() {
             // back to where the keys were
             let is_there = side == Side::Right && frame.line.is_some();
             return is_there.then(|| Place::Pane(tab.active()));
@@ -1050,7 +1100,11 @@ impl Desk {
     /// The agent, then the panes, and the agent again.
     fn go_to_next(&mut self) {
         let Some(tab) = self.tab() else { return };
-        let next = if self.in_agent { 0 } else { tab.active() + 1 };
+        let next = if self.is_in_agent() {
+            0
+        } else {
+            tab.active() + 1
+        };
         if next < tab.len() {
             self.choose_pane(next);
         } else if self.frame().line.is_some() {
@@ -1064,14 +1118,15 @@ impl Desk {
     fn can_nudge(&self, side: Side) -> bool {
         let is_across = matches!(side, Side::Left | Side::Right);
         let has_more = self.tab().is_some_and(|tab| tab.len() > 1);
-        is_across && self.frame().line.is_some() || has_more && !self.in_agent
+        is_across && self.frame().line.is_some() || has_more && !self.is_in_agent()
     }
 
     /// The line at the pane, or that at the agent when the pane has none.
     fn nudge(&mut self, side: Side) {
         let (active, frame) = (self.strip.active(), self.frame());
+        let is_in_agent = self.is_in_agent();
         let tab = self.strip.iter_mut().nth(active);
-        let is_moved = match tab.filter(|_| !self.in_agent) {
+        let is_moved = match tab.filter(|_| !is_in_agent) {
             Some(tab) => tab.nudge(tab.active(), side, frame.tab),
             None => false,
         };
@@ -1164,7 +1219,7 @@ impl Desk {
         // must not type anything
         if let Some(side) = side_of(key.key) {
             let has_more = self.tab().is_some_and(|tab| tab.len() > 1);
-            let is_ours = has_more && !self.in_agent;
+            let is_ours = has_more && !self.is_in_agent();
             if key.is(ALT, key.key) {
                 let next = self.neighbour(side);
                 match next {
@@ -1192,7 +1247,8 @@ impl Desk {
                 }
             }
             Some(Page::Sessions) => self.list_key(key),
-            _ => {}
+            // who types to the agent stays there when the window grows
+            None => self.in_agent |= !matches!(key.key, Key::Other(key) if key.is_modifier()),
         }
     }
 
@@ -1352,6 +1408,7 @@ impl Desk {
             (Action::Press(Button::Left), Target::Agent) if !self.in_agent => {
                 self.go_to_agent(true);
             }
+            (Action::Press(Button::Left), Target::Swap) => self.run(Command::Agent),
             (Action::Press(Button::Left), Target::Tab(index)) => {
                 self.show(index);
                 self.dragged = (!self.strip.is_pinned(index)).then_some(Dragged::Tab(index));
@@ -1586,7 +1643,8 @@ mod tests {
         /// the list and the numbers of sessions. The shown tab is in brackets,
         /// and who has the keys has a star.
         fn look(&self) -> String {
-            let agent = match (self.desk.frame().agent, self.desk.in_agent) {
+            let is_in_agent = self.desk.is_in_agent();
+            let agent = match (self.desk.frame().agent, is_in_agent) {
                 (None, _) => vec![],
                 (Some(_), false) => vec!["f".into()],
                 (Some(_), true) => vec!["f*".into()],
@@ -1595,7 +1653,7 @@ mod tests {
             let tab = |(index, panes): (usize, &Panes<Page>)| {
                 let is_shown = index == self.desk.strip.active();
                 let page = |(pane, page): (usize, &Page)| {
-                    let has_keys = is_shown && !self.desk.in_agent && pane == panes.active();
+                    let has_keys = is_shown && !is_in_agent && pane == panes.active();
                     let name = match page {
                         Page::Sessions => "l".into(),
                         Page::Terminal(page) => page.number.to_string(),
@@ -1825,56 +1883,101 @@ mod tests {
     }
 
     #[test]
-    fn in_a_narrow_window_the_agent_and_the_tab_take_turns() {
+    fn in_a_narrow_window_the_agent_has_the_place_and_the_tab_is_opened() {
         within_a_minute(|| {
             let narrow = Rect {
                 width: 100,
                 ..WINDOW
             };
-            let mut room = enter(&Daemon::new(|| {}));
-            room.menu('n');
-            room.desk.resize(narrow, (0, 0));
-            assert_eq!(room.look(), "l [1*]");
-            assert_eq!(room.desk.areas(), [Rect::new(0, 1, 100, 50)]);
-            // nothing is beside: the program has the arrows
-            assert_eq!(room.desk.neighbour(Side::Left), None);
-            // one key shows it, and the tab again
-            room.press_with(ALT, Key::Char('`'));
-            assert_eq!(room.look(), "f* l [1]");
-            assert_eq!(room.desk.frame().agent, Some(Rect::new(0, 1, 100, 50)));
-            assert!(room.desk.areas().is_empty());
-            // a bell under it is marked at the tab; one from before the first
-            // picture of the terminal would not be heard
             let page = |desk: &Desk, is_it: fn(&TerminalPage) -> bool| {
                 let page = desk.strip.get(1).unwrap().get(0).unwrap();
                 matches!(page, Page::Terminal(page) if is_it(page))
             };
-            type_in(room.desk.terminal(1, 0).unwrap(), "echo re''ady");
-            room.wait("the shell", |desk| {
+            let columns = |page: &TerminalPage| page.session().terminal.lock().size().columns;
+            let mut room = enter(&Daemon::new(|| {}));
+            room.menu('n');
+            type_in(
+                room.desk.active_terminal().unwrap(),
+                "echo re''ady; sleep 30",
+            );
+            room.wait("the program", |desk| {
                 page(desk, |page| {
                     let terminal = page.session().terminal.lock();
                     terminal.text((0, 0), (49, 0)).contains("ready")
                 })
             });
-            type_in(room.desk.terminal(1, 0).unwrap(), "printf '\\a'");
+            assert_eq!(
+                (room.look().as_str(), room.desk.swap_hint()),
+                ("f l [1*]", None)
+            );
+            let before = columns(room.desk.active_terminal().unwrap());
+            assert_eq!(before, 126);
+
+            // the window shrinks: the agent has it, and says where the rest is
+            room.desk.resize(narrow, (0, 0));
+            assert_eq!(room.look(), "f* l [1]");
+            assert_eq!(room.desk.frame().agent, Some(Rect::new(0, 1, 100, 50)));
+            assert!(room.desk.swap_hint().unwrap().contains("вкладки"));
+            assert!(room.desk.areas().is_empty());
+            // the program goes on, and nobody has made it narrow
+            room.desk.resize(Rect { width: 5, ..narrow }, (0, 0));
+            room.desk.resize(narrow, (0, 0));
+            room.desk.list();
+            assert_eq!(room.desk.sessions[0].running.as_deref(), Some("sleep"));
+            assert_eq!(columns(room.desk.terminal(1, 0).unwrap()), before);
+            // a bell under it is marked at the tab
+            type_in(room.desk.terminal(1, 0).unwrap(), "\u{3}printf '\\a'");
             room.wait("the bell", |desk| page(desk, |page| page.calls));
+
+            // more room again: the keys are where they were
+            room.desk.resize(WINDOW, (0, 0));
+            assert_eq!(room.look(), "f l [1*]");
+
+            // one key opens the tab, and the same one closes it
+            room.desk.resize(narrow, (0, 0));
             room.press_with(ALT, Key::Char('`'));
             assert_eq!(room.look(), "l [1*]");
-            // whoever takes a tab wants to see it
+            assert!(room.desk.swap_hint().unwrap().contains(AGENT));
+            assert_eq!(room.desk.areas(), [Rect::new(0, 1, 100, 50)]);
+            room.desk.resize(narrow, (0, 0));
+            room.wait("the size", |desk| {
+                page(desk, |page| {
+                    page.session().terminal.lock().size().columns == 100
+                })
+            });
+            // nothing is beside: the program has the arrows
+            assert_eq!(room.desk.neighbour(Side::Left), None);
+            room.click(Target::Swap, (90, 0));
+            assert_eq!(room.look(), "f* l [1]");
             room.menu('f');
+            assert_eq!(room.look(), "l [1*]");
+            // it is still the agent that a narrow window belongs to
+            room.desk.resize(WINDOW, (0, 0));
+            room.desk.resize(narrow, (0, 0));
+            assert_eq!(room.look(), "f* l [1]");
+
+            // whoever takes a tab wants to see it
             room.press_with(Modifiers::CONTROL, Key::PageUp);
             assert_eq!(room.look(), "[l*] 1");
-            // to show it is to show it, though it was not hidden by anybody
+            // what is not seen is shown, and what is seen is hidden
             room.menu('a');
             assert_eq!(room.look(), "f* [l] 1");
-            // more room: both are seen, and the keys are where they were
+            room.menu('a');
+            assert_eq!(
+                (room.look().as_str(), room.desk.swap_hint()),
+                ("[l*] 1", None)
+            );
+            assert!(!room.desk.settings.agent);
+            room.menu('a');
+
+            // who has typed to the agent stays there when the window grows
+            room.press(Key::Other(omni_term::keys::Other::LeftShift));
+            room.desk.resize(WINDOW, (0, 0));
+            assert_eq!(room.look(), "f [l*] 1");
+            room.desk.resize(narrow, (0, 0));
+            room.press(Key::Char('x'));
             room.desk.resize(WINDOW, (0, 0));
             assert_eq!(room.look(), "f* [l] 1");
-            assert_eq!(room.desk.areas().len(), 1);
-            room.desk.resize(narrow, (0, 0));
-            room.menu('a');
-            assert_eq!(room.look(), "[l*] 1");
-            assert!(!room.desk.settings.agent);
         });
     }
 

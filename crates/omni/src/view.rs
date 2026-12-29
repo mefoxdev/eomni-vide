@@ -189,10 +189,14 @@ fn draw_agent(desk: &Desk, buffer: &mut Buffer, area: Rect) {
     let area = inset(area);
     let menu = desk.settings.menu.name();
     let hint = Command::Agent.hint();
+    let way = match desk.swap_hint() {
+        Some(_) => format!("Вкладки с терминалами открывает {hint}, обратно тоже {hint}."),
+        None => format!("Перейти сюда и обратно: {hint}."),
+    };
     let texts = [
         (AGENT.into(), TITLE),
         ("Здесь будет агент. Его пока нет.".into(), PLAIN),
-        (format!("Перейти сюда и обратно: {hint}."), QUIET),
+        (way, QUIET),
         (
             format!("Терминалы рядом: {menu}, затем T — один или V — два."),
             QUIET,
@@ -296,15 +300,24 @@ fn draw_bar(desk: &Desk, mode: &str, buffer: &mut Buffer, bar: Rect, places: &mu
             }
         })
         .collect();
-    // the tabs matter more than what is after them
+    let swap = desk
+        .swap_hint()
+        .map_or(String::new(), |hint| format!(" {hint} "));
+    // the tabs matter more than what is after them, but not more than how the
+    // terminals are found in a small window
     let mut right = bar.right();
     for (text, target, least) in [
+        (swap.as_str(), Target::Swap, width(&swap)),
         (menu.as_str(), Target::Menu, 40),
-        (mode.as_str(), Target::Nothing, 70),
+        (mode.as_str(), Target::Nothing, 55),
     ] {
-        if bar.width >= least && !text.is_empty() {
+        if right - bar.x >= least && !text.is_empty() {
             right -= width(text);
-            widgets::text(buffer, right, bar.y, width(text), text, RAISED);
+            let style = match target {
+                Target::Swap => RAISED.add_modifier(Modifier::BOLD),
+                _ => RAISED,
+            };
+            widgets::text(buffer, right, bar.y, width(text), text, style);
             places.put(Rect::new(right, bar.y, width(text), 1), target);
         }
     }
@@ -402,7 +415,8 @@ fn draw_sessions(
 fn draw_menu(desk: &Desk, chosen: usize, buffer: &mut Buffer, page: Rect, places: &mut Places) {
     let commands = desk.commands();
     let width = |text: &str| text.chars().count() as u16;
-    let names = commands.iter().map(|c| width(&c.name())).max().unwrap_or(0);
+    let names = commands.iter().map(|c| width(&desk.name(*c))).max();
+    let names = names.unwrap_or(0);
     let hints = Command::ALL.map(|c| width(c.hint())).into_iter().max();
     let menu = desk.settings.menu.name();
     let foot = format!("1–9 — вкладка по номеру, ещё раз {menu} — отдать её программе");
@@ -419,7 +433,7 @@ fn draw_menu(desk: &Desk, chosen: usize, buffer: &mut Buffer, page: Rect, places
         let letter = command.letter().to_ascii_uppercase().to_string();
         widgets::text(buffer, line.x + 1, y, 1, &letter, style);
         let room = line.width.saturating_sub(4);
-        let name = command.name();
+        let name = desk.name(*command);
         widgets::text(buffer, line.x + 4, y, room, &name, style);
         let key = command.hint();
         let from = line.right().saturating_sub(width(key) + 1);

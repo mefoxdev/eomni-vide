@@ -22,12 +22,12 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// `agent`: its share, if it is shown at all, and whether it has the keys.
+    /// `agent`: its share, if it is shown at all.
     ///
     /// A terminal keeps its 80 columns, and the agent has to do with the rest.
-    /// If that is too little, the two take turns: the one with the keys is
-    /// seen.
-    pub fn new(window: Rect, agent: Option<(u16, bool)>) -> Frame {
+    /// If that is too little for it, it has the window, and the tab is seen
+    /// only when it `is_open`.
+    pub fn new(window: Rect, agent: Option<u16>, is_open: bool) -> Frame {
         let alone = Frame {
             agent: None,
             line: None,
@@ -41,12 +41,12 @@ impl Frame {
                 ..window
             },
         };
-        let Some((share, has_keys)) = agent else {
+        let Some(share) = agent else {
             return alone;
         };
         let Some(most) = most(window) else {
             return Frame {
-                agent: has_keys.then_some(alone.tab),
+                agent: (!is_open).then_some(alone.tab),
                 ..alone
             };
         };
@@ -75,6 +75,11 @@ impl Frame {
     }
 }
 
+/// There is no room for the agent beside a terminal.
+pub fn is_narrow(window: Rect) -> bool {
+    most(window).is_none()
+}
+
 /// The greatest width of the agent. None: there is no room beside it.
 fn most(window: Rect) -> Option<u16> {
     let most = window.width.checked_sub(WIDE + 1)?;
@@ -98,14 +103,14 @@ mod tests {
 
     #[test]
     fn the_agent_has_the_whole_height_and_the_bar_is_over_the_rest() {
-        let frame = Frame::new(window(156), Some((USUAL_WIDTH, false)));
+        let frame = Frame::new(window(156), Some(USUAL_WIDTH), false);
         assert_eq!(frame.agent, Some(Rect::new(0, 0, 58, 40)));
         assert_eq!(frame.line, Some(Rect::new(58, 0, 1, 40)));
         assert_eq!(frame.bar, Rect::new(59, 0, 97, 1));
         assert_eq!(frame.tab, Rect::new(59, 1, 97, 39));
-        // who has the keys changes nothing while there is room
-        assert_eq!(Frame::new(window(156), Some((USUAL_WIDTH, true))), frame);
-        let alone = Frame::new(window(156), None);
+        // while there is room for both, both are seen
+        assert_eq!(Frame::new(window(156), Some(USUAL_WIDTH), true), frame);
+        let alone = Frame::new(window(156), None, false);
         assert_eq!((alone.agent, alone.line), (None, None));
         assert_eq!(alone.tab, Rect::new(0, 1, 156, 39));
     }
@@ -113,19 +118,21 @@ mod tests {
     #[test]
     fn a_terminal_keeps_its_eighty_columns() {
         for (width, agent) in [(300, 111), (120, 39), (111, 30)] {
-            let frame = Frame::new(window(width), Some((USUAL_WIDTH, false)));
+            let frame = Frame::new(window(width), Some(USUAL_WIDTH), false);
             assert_eq!(frame.agent.unwrap().width, agent, "{width}");
-            assert!(frame.tab.width >= 80);
+            assert!(frame.tab.width >= 80 && !is_narrow(window(width)));
         }
-        // no room for both: the one with the keys is seen
+        // no room for both: the agent has it, until the tab is opened
         for width in [110, 80, 3, 0] {
-            let frame = Frame::new(window(width), Some((USUAL_WIDTH, false)));
-            assert_eq!(frame, Frame::new(window(width), None));
-            let agent = Frame::new(window(width), Some((USUAL_WIDTH, true)));
-            assert_eq!((agent.agent, agent.tab), (Some(frame.tab), frame.tab));
-            assert!(agent.is_covered());
+            assert!(is_narrow(window(width)));
+            let alone = Frame::new(window(width), None, false);
+            let open = Frame::new(window(width), Some(USUAL_WIDTH), true);
+            assert_eq!(open, alone);
+            let agent = Frame::new(window(width), Some(USUAL_WIDTH), false);
+            assert_eq!((agent.agent, agent.tab), (Some(alone.tab), alone.tab));
+            assert!(agent.is_covered() && !open.is_covered());
         }
-        Frame::new(Rect::default(), Some((USUAL_WIDTH, true)));
+        Frame::new(Rect::default(), Some(USUAL_WIDTH), false);
     }
 
     #[test]
@@ -133,7 +140,7 @@ mod tests {
         for whole in 111..900 {
             for width in LEAST..=whole - 81 {
                 let share = share(window(whole), width).unwrap();
-                let frame = Frame::new(window(whole), Some((share, false)));
+                let frame = Frame::new(window(whole), Some(share), false);
                 assert_eq!(frame.agent.unwrap().width, width, "of {whole}");
             }
         }
