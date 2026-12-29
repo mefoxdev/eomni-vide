@@ -1,16 +1,24 @@
 //! A program in a terminal of its own.
 
-use rustix::process::{Pid, Signal};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
 use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
-use rustix::termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize};
+use rustix::termios::{
+    InputModes, OptionalActions, Winsize, tcgetattr, tcgetpgrp, tcsetattr, tcsetwinsize,
+};
 use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 pub struct Pty {
     master: File,
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    pid: Pid,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -22,6 +30,12 @@ pub struct Size {
     pub height: u16,
 }
 
+/// A program that is asked to leave gets this long to save its work.
+const TIME_TO_LEAVE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3000 });
+/// What a program has written before it left comes at once, or not at all:
+/// others it has left behind may go on writing for ever.
+const LAST_WORDS: usize = 1 << 20;
+
 impl Pty {
     /// Starts the program. `TERM` is one that every server knows.
     pub fn open(mut command: Command, size: Size) -> io::Result<Pty> {
@@ -30,6 +44,7 @@ impl Pty {
         grantpt(&master)?;
         unlockpt(&master)?;
         let slave = ioctl_tiocgptpeer(&master, flags)?;
+        rustix::io::ioctl_fionbio(&master, true)?;
         tcsetwinsize(&slave, winsize(size))?;
         // else Backspace takes half of a letter that is not English
         let mut modes = tcgetattr(&slave)?;
@@ -41,6 +56,7 @@ impl Pty {
             .stderr(slave)
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
+            .env("TERM_PROGRAM", "omni")
             .env_remove("COLUMNS")
             .env_remove("LINES");
         // SAFETY: between fork and exec only two system calls are made, and
@@ -56,38 +72,81 @@ impl Pty {
         let child = command.spawn()?;
         Ok(Pty {
             master: master.into(),
-            child,
+            pid: Pid::from_child(&child),
+            child: Arc::new(Mutex::new(child)),
         })
     }
 
-    /// Reads end when the last program in the terminal has left.
+    /// Reads end when the program has left. What it has left behind in the
+    /// background does not hold the terminal open.
     pub fn reader(&self) -> io::Result<impl Read + Send + 'static> {
-        Ok(Reader(self.master.try_clone()?))
+        Ok(Reader {
+            master: self.master.try_clone()?,
+            process: pidfd_open(self.pid, PidfdFlags::empty())?,
+            last_words: LAST_WORDS,
+        })
     }
 
-    pub fn writer(&self) -> io::Result<File> {
-        self.master.try_clone()
+    pub fn writer(&self) -> io::Result<impl Write + Send + 'static> {
+        Ok(Writer(self.master.try_clone()?))
     }
 
     pub fn resize(&self, size: Size) -> io::Result<()> {
         Ok(tcsetwinsize(&self.master, winsize(size))?)
     }
 
-    pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait()
+    /// The process that has the terminal now, if it is not the one that was
+    /// started here: what a shell runs.
+    pub fn foreground(&self) -> Option<i32> {
+        let group = tcgetpgrp(&self.master).ok()?;
+        (group != self.pid).then(|| group.as_raw_nonzero().get())
+    }
+
+    /// Asks the program to leave, and makes it if it does not.
+    pub fn hang_up(&self) {
+        if !self.signal(Signal::HUP) {
+            return;
+        }
+        // one that is stopped could not hear it
+        self.signal(Signal::CONT);
+        let Ok(process) = pidfd_open(self.pid, PidfdFlags::empty()) else {
+            return;
+        };
+        let (process_of, pid) = (self.child.clone(), self.pid);
+        thread::spawn(move || {
+            let time = Timespec {
+                tv_sec: TIME_TO_LEAVE.as_secs() as i64,
+                tv_nsec: TIME_TO_LEAVE.subsec_nanos().into(),
+            };
+            _ = poll(&mut [PollFd::new(&process, PollFlags::IN)], Some(&time));
+            signal(&process_of, pid, Signal::KILL);
+            // nobody else would take its last word, and it would stay a zombie
+            _ = lock(&process_of).wait();
+        });
+    }
+
+    fn signal(&self, what: Signal) -> bool {
+        signal(&self.child, self.pid, what)
     }
 }
 
 impl Drop for Pty {
     /// A closed terminal hangs up, as a modem did.
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait()
-            && let Some(pid) = Pid::from_raw(self.child.id() as i32)
-        {
-            // it may have left by itself a moment ago
-            _ = rustix::process::kill_process_group(pid, Signal::HUP);
-        }
+        self.hang_up();
     }
+}
+
+fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// To the program and what it has started in its group. False: it has left,
+/// and its number may belong to another one.
+fn signal(process: &Mutex<Child>, pid: Pid, what: Signal) -> bool {
+    let mut process = lock(process);
+    let runs = matches!(process.try_wait(), Ok(None));
+    runs && rustix::process::kill_process_group(pid, what).is_ok()
 }
 
 fn winsize(size: Size) -> Winsize {
@@ -99,26 +158,91 @@ fn winsize(size: Size) -> Winsize {
     }
 }
 
-struct Reader(File);
+struct Reader {
+    master: File,
+    process: OwnedFd,
+    last_words: usize,
+}
+
+impl Reader {
+    /// Waits for output or for the end of the program: which of them came.
+    fn wait(&self) -> io::Result<(bool, bool)> {
+        let look = |time: Option<&Timespec>| loop {
+            let mut both = [
+                PollFd::new(&self.master, PollFlags::IN),
+                PollFd::new(&self.process, PollFlags::IN),
+            ];
+            match poll(&mut both, time) {
+                Ok(_) => return Ok(both.map(|fd| !fd.revents().is_empty()).into()),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(io::Error::from(e)),
+            }
+        };
+        match look(None)? {
+            // it may have written between the two looks and left
+            (false, true) => look(Some(&Timespec::default())),
+            both => Ok(both),
+        }
+    }
+}
 
 impl Read for Reader {
+    /// As much as there is: Linux gives 4 KiB at a time, and to take a flood
+    /// in such small pieces costs more than to understand it.
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         const EIO: i32 = 5;
-        loop {
-            return match self.0.read(buffer) {
-                // Linux says so when nobody has the other side open
-                Err(e) if e.raw_os_error() == Some(EIO) => Ok(0),
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                other => other,
-            };
+        let (mut have, mut closed) = (0, false);
+        while have == 0 && !closed {
+            let (output, left) = self.wait()?;
+            if !output || left && self.last_words == 0 {
+                return Ok(0);
+            }
+            while have < buffer.len() && !closed {
+                match self.master.read(&mut buffer[have..]) {
+                    Ok(0) => closed = true,
+                    Ok(n) => have += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    // Linux says so when nobody has the other side open
+                    Err(e) if e.raw_os_error() == Some(EIO) => closed = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if left {
+                self.last_words = self.last_words.saturating_sub(have);
+            }
         }
+        Ok(have)
+    }
+}
+
+/// The two ends share one description, so writes do not wait by themselves.
+struct Writer(File);
+
+impl Write for Writer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.0.write(bytes) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let room = PollFd::new(&self.0, PollFlags::OUT);
+                    match poll(&mut [room], None) {
+                        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                done => return done,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     const SIZE: Size = Size {
         columns: 91,
@@ -141,11 +265,11 @@ mod tests {
 
     #[test]
     fn a_program_sees_a_terminal_of_the_right_size() {
-        let mut pty = shell("stty size; tty; echo $TERM; exit 3");
+        let pty = shell("stty size; tty; echo $TERM; exit 3");
         let out = all(&pty);
         assert!(out.starts_with("33 91\r\n/dev/pts/"), "{out:?}");
         assert!(out.ends_with("xterm-256color\r\n"), "{out:?}");
-        assert_eq!(pty.wait().unwrap().code(), Some(3));
+        assert_eq!(lock(&pty.child).wait().unwrap().code(), Some(3));
     }
 
     #[test]
@@ -160,15 +284,14 @@ mod tests {
 
     #[test]
     fn control_c_reaches_the_program() {
-        let mut pty =
-            shell("trap 'echo caught; exit 0' INT; echo ready; while :; do sleep 0.05; done");
+        let pty = shell("trap 'echo caught; exit 0' INT; echo ready; while :; do sleep 0.05; done");
         let mut reader = pty.reader().unwrap();
         let mut buffer = [0; 64];
         let n = reader.read(&mut buffer).unwrap();
         assert_eq!(&buffer[..n], b"ready\r\n");
         pty.writer().unwrap().write_all(b"\x03").unwrap();
         assert!(all(&pty).contains("caught"));
-        assert!(pty.wait().unwrap().success());
+        assert!(lock(&pty.child).wait().unwrap().success());
     }
 
     #[test]
@@ -179,5 +302,39 @@ mod tests {
         assert_eq!(reader.read(&mut buffer).unwrap(), b"ready\r\n".len());
         drop(pty);
         assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_program_that_will_not_leave_is_made_to() {
+        let pty = shell("trap '' HUP; echo ready; while :; do sleep 0.05; done");
+        let mut reader = pty.reader().unwrap();
+        let mut buffer = [0; 64];
+        assert_eq!(reader.read(&mut buffer).unwrap(), b"ready\r\n".len());
+        pty.hang_up();
+        assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+    }
+
+    #[test]
+    fn what_is_left_in_the_background_does_not_hold_the_terminal() {
+        let begun = std::time::Instant::now();
+        assert_eq!(all(&shell("sleep 20 & echo bye")), "bye\r\n");
+        // not even one that writes as long as there is anyone to read
+        let out = all(&shell(
+            "trap '' HUP; (while echo noise; do :; done) & echo bye",
+        ));
+        assert!(out.contains("bye"));
+        assert!(begun.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_shell_is_told_from_what_it_runs() {
+        let pty = shell("read x; set -m; sleep 20; echo done");
+        assert_eq!(pty.foreground(), None);
+        pty.writer().unwrap().write_all(b"\n").unwrap();
+        let begun = std::time::Instant::now();
+        while pty.foreground().is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

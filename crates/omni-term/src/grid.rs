@@ -2,6 +2,7 @@
 //! a line that scrolls away does not move.
 
 use crate::cell::{Cell, Glyph, Part, StyleId};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// A line. Cells it does not have are blank: short lines stay short in the
@@ -20,6 +21,10 @@ impl Row {
 
     pub fn get(&self, x: usize) -> Cell {
         self.cells.get(x).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn from_cells(cells: Vec<Cell>, wrapped: bool) -> Row {
+        Row { cells, wrapped }
     }
 
     fn reset(&mut self, blank: Cell, columns: usize) {
@@ -129,13 +134,13 @@ impl Row {
 }
 
 /// Where the cursor is on the screen.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
     pub x: usize,
     pub y: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Grid {
     /// The history, then the screen: the last `rows` lines.
     lines: VecDeque<Row>,
@@ -155,6 +160,15 @@ impl Grid {
             history,
             dropped: 0,
         }
+    }
+
+    /// Whether a grid that came from elsewhere can be used.
+    pub(crate) fn is_sound(&self, columns: usize, rows: usize) -> bool {
+        (self.columns, self.rows) == (columns, rows)
+            && (rows..=rows.saturating_add(self.history)).contains(&self.lines.len())
+            && self.lines.iter().all(|row| row.cells.len() <= columns)
+            // these numbers only grow
+            && self.dropped < 1 << 62
     }
 
     fn base(&self) -> usize {

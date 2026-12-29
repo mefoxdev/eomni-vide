@@ -25,6 +25,22 @@ pub struct Metrics {
     dot: Pixels,
 }
 
+impl Metrics {
+    /// The terminal that fits there; None: there is no room for one.
+    pub fn fit(&self, area: Size<Pixels>, scale: f32) -> Option<omni_proto::Size> {
+        let whole = |v: f32| v.clamp(0., f32::from(u16::MAX)) as u16;
+        let pixels = |p: Pixels| whole((f32::from(p) * scale).round());
+        let size = omni_proto::Size {
+            columns: whole(area.width / self.cell.width),
+            rows: whole(area.height / self.cell.height),
+            cell_width: pixels(self.cell.width),
+            cell_height: pixels(self.cell.height),
+        };
+        // the core has a least size of its own
+        (size.columns >= 2 && size.rows >= 1).then_some(size)
+    }
+}
+
 /// A picture over or under the text.
 #[derive(Clone)]
 pub struct Picture {

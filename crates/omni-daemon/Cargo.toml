@@ -11,7 +11,10 @@ name = "omnid"
 path = "src/main.rs"
 
 [dependencies]
+async-channel.workspace = true
 omni-proto.workspace = true
+omni-term.workspace = true
+parking_lot.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 

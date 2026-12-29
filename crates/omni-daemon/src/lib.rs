@@ -1,4 +1,11 @@
-//! The parts of the daemon. The app uses `pty` by itself until it can reach
-//! the daemon through the protocol.
+//! The daemon, and how to reach it. It holds the terminals with the programs
+//! in them, so they live on when a window closes or crashes.
 
-pub mod pty;
+pub mod client;
+mod outbox;
+pub mod place;
+mod pty;
+pub mod server;
+mod session;
+#[cfg(test)]
+mod tests;

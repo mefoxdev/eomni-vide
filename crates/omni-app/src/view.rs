@@ -3,13 +3,13 @@
 use crate::frames::FrameLog;
 use crate::keyboard::{Heard, Keyboard};
 use crate::paint::{Frame, Metrics, Painter, Picture, View, grounds, hsla};
-use crate::session::Session;
 use gpui::{
     Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Hsla, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
+    EventEmitter, FocusHandle, Hsla, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, ScrollDelta,
     ScrollEvent, UTF16Selection, Window, canvas, div, prelude::*,
 };
+use omni_daemon::client::Session;
 use omni_term::input;
 use omni_term::keys::{self, Key, KeyEvent, Kind, Modifiers};
 use omni_term::mouse::{self, Action, Button};
@@ -19,6 +19,17 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// What the window has to know of a terminal.
+pub enum TerminalEvent {
+    /// There is another title.
+    Title,
+    Bell,
+    /// The program has left.
+    Ended,
+}
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 /// A place in the text: a line of the grid and a column.
 type Place = (u64, usize);
@@ -34,6 +45,11 @@ pub struct TerminalView {
     /// Keys the program has been told of and that are still down.
     pressed: Vec<u32>,
     metrics: Option<(Metrics, Bounds<Pixels>)>,
+    /// The size the daemon was asked for. The terminal may have another: there
+    /// can be another window that shows it.
+    wanted: Option<omni_proto::Size>,
+    /// The size at the last frame.
+    size: Option<Size>,
     frame: Rc<Frame>,
     /// Since when a program has been drawing in secret (mode 2026).
     held: Option<Instant>,
@@ -68,7 +84,7 @@ const SIGN_FADES: Duration = Duration::from_millis(250);
 impl TerminalView {
     pub fn new(
         session: Session,
-        painter: Painter,
+        painter: Rc<RefCell<Painter>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -76,6 +92,8 @@ impl TerminalView {
         cx.on_focus(&focus, window, |view, _, cx| {
             cx.global_mut::<Keyboard>().forget();
             view.pressed.clear();
+            // whoever works here decides how large it is
+            view.wanted = None;
             view.tell_focus(true);
         })
         .detach();
@@ -89,8 +107,7 @@ impl TerminalView {
                     return;
                 }
             }
-            // the program has left
-            cx.update(|cx| cx.quit());
+            _ = view.update(cx, |_, cx| cx.emit(TerminalEvent::Ended));
         })
         .detach();
         cx.spawn(async move |view, cx| {
@@ -105,12 +122,14 @@ impl TerminalView {
         TerminalView {
             session,
             focus,
-            painter: Rc::new(RefCell::new(painter)),
+            painter,
             top: None,
             selection: None,
             marked: None,
             pressed: vec![],
             metrics: None,
+            wanted: None,
+            size: None,
             frame: Rc::default(),
             held: None,
             reversal: (0, Instant::now()),
@@ -134,10 +153,10 @@ impl TerminalView {
             Event::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Event::Bell => {
                 self.rung = Some(Instant::now());
+                cx.emit(TerminalEvent::Bell);
                 cx.notify();
             }
-            // the title belongs to the tab, and there are none yet
-            Event::Title(_) => {}
+            Event::Title => cx.emit(TerminalEvent::Title),
         }
     }
 
@@ -187,20 +206,10 @@ impl TerminalView {
         let mut painter = self.painter.borrow_mut();
         let metrics = painter.metrics(window);
         self.metrics = Some((metrics, bounds));
-        let scale = window.scale_factor();
-        let pixels = |p: Pixels| (f32::from(p) * scale).round() as u32;
-        let size = Size {
-            columns: (bounds.size.width / metrics.cell.width) as usize,
-            rows: (bounds.size.height / metrics.cell.height) as usize,
-            cell_width: pixels(metrics.cell.width),
-            cell_height: pixels(metrics.cell.height),
-        };
-        let now = self.session.terminal.lock().size();
-        // the core has a least size of its own
-        if size.columns >= 2 && size.rows >= 1 && size != now {
-            self.session.resize(size);
-            // lines have new numbers
-            (self.selection, self.top) = (None, None);
+        let fits = metrics.fit(bounds.size, window.scale_factor());
+        if fits.is_some() && fits != self.wanted {
+            self.wanted = fits;
+            fits.inspect(|size| self.session.resize(*size));
         }
 
         let terminal = self.session.terminal.lock();
@@ -211,6 +220,10 @@ impl TerminalView {
             }
         } else {
             self.held = None;
+        }
+        if self.size.replace(terminal.size()) != Some(terminal.size()) {
+            // lines have new numbers
+            (self.selection, self.top) = (None, None);
         }
         let grid = terminal.grid();
         let (first, screen) = (grid.first_line() as f64, grid.screen_line() as f64);
@@ -292,7 +305,7 @@ impl TerminalView {
         }
         let is_modifier = matches!(key.event.key, Key::Other(key) if key.is_modifier());
         if is_modifier || key.event.kind == Kind::Release {
-            self.session.write(bytes);
+            self.session.write(&bytes);
         } else {
             self.type_in(bytes, cx);
         }
@@ -300,7 +313,7 @@ impl TerminalView {
 
     /// Typing goes back to the end of the text.
     fn type_in(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
-        self.session.write(bytes);
+        self.session.write(&bytes);
         (self.top, self.selection) = (None, None);
         cx.notify();
     }
@@ -368,12 +381,13 @@ impl TerminalView {
             control: held.control,
             ..Modifiers::NONE
         };
-        self.session.write(mouse::encode(action, x, y, held, modes));
+        self.session
+            .write(&mouse::encode(action, x, y, held, modes));
     }
 
     fn tell_focus(&mut self, has: bool) {
         let modes = self.session.terminal.lock().modes();
-        self.session.write(mouse::focus(has, modes));
+        self.session.write(&mouse::focus(has, modes));
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -472,7 +486,7 @@ impl TerminalView {
                 let count = whole_lines(&mut self.unsent.1, down);
                 let key = if count < 0 { Key::Up } else { Key::Down };
                 let arrow = keys::encode(&KeyEvent::new(key, Modifiers::NONE), modes);
-                self.session.write(arrow.repeat(count.unsigned_abs()));
+                self.session.write(&arrow.repeat(count.unsigned_abs()));
             }
         } else if self.scroll_by(down) {
             cx.notify();

@@ -5,6 +5,6 @@ pub mod action;
 pub mod frame;
 pub mod message;
 
-pub use action::{Action, Risk};
+pub use action::{Action, Open, Opener, Risk, SessionInfo, Size, Theme};
 pub use frame::{Frame, Kind};
 pub use message::{Message, VERSION};

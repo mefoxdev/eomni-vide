@@ -8,6 +8,7 @@
 //! (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>) with all its flags.
 
 use crate::terminal::Modes;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +244,7 @@ impl KeyEvent {
 }
 
 /// What a program has asked for with the protocol of Kitty.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flags(u8);
 
 impl Flags {

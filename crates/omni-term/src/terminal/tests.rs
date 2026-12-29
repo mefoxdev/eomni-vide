@@ -245,10 +245,7 @@ fn nothing_a_program_wrote_comes_back() {
     let replies = String::from_utf8(t.take_replies()).unwrap();
     assert!(!replies.contains("evil"), "{replies:?}");
     let events = t.take_events();
-    assert_eq!(
-        events,
-        [Event::Title("evil".into()), Event::Copy("evil".into())]
-    );
+    assert_eq!(events, [Event::Title, Event::Copy("evil".into())]);
 }
 
 #[test]

@@ -1,18 +1,23 @@
 //! omnid: one program for the admin's machine and for a server.
-//!
-//! So far it only shakes hands: `omnid stdio` answers on its own stdin and
-//! stdout. Later this command will join them to the socket of a daemon in the
-//! background, which keeps the sessions when the connection breaks.
 
-use omni_proto::frame::CONTROL;
-use omni_proto::{Action, Frame, Kind, Message, VERSION};
-use std::io::{self, ErrorKind, Read, Write};
-use std::process::ExitCode;
+use omni_daemon::client::reach;
+use omni_daemon::{place, server};
+use omni_proto::VERSION;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, ExitCode};
+use std::thread;
+
+const USAGE: &str = "usage: omnid command
+  daemon     hold the sessions of this user, until there are none
+  stdio      speak with the daemon through stdin and stdout; start it if needed
+  --version";
 
 fn main() -> ExitCode {
-    let command = std::env::args().nth(1);
-    match command.as_deref() {
-        Some("stdio") => match serve(&mut io::stdin().lock(), &mut io::stdout().lock()) {
+    match std::env::args().nth(1).as_deref() {
+        Some("daemon") => server::main(),
+        Some("stdio") => match join() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("omnid: {e}");
@@ -24,100 +29,32 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: omnid stdio | --version");
+            eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
 }
 
-/// Speaks with one client until it leaves.
-fn serve(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
-    send(to, &Message::Hello { version: VERSION })?;
-    match receive(from)? {
-        None => return Ok(()),
-        Some(Message::Hello { version: VERSION }) => {}
-        Some(Message::Hello { version }) => {
-            return Err(invalid(format!(
-                "the client speaks protocol {version}, this is {VERSION}"
-            )));
+/// Joins stdin and stdout to the socket: this end of `ssh host omnid stdio`.
+fn join() -> io::Result<()> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.arg("daemon");
+    let daemon = reach(&place::directory()?, command, Ok)?;
+    let (from, to) = (daemon.try_clone()?, daemon);
+    thread::spawn(move || {
+        _ = pass(&mut io::stdin().lock(), &mut &to);
+        _ = UnixStream::shutdown(&to, Shutdown::Write);
+    });
+    pass(&mut &from, &mut io::stdout().lock())
+}
+
+fn pass(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        match from.read(&mut buffer)? {
+            0 => return Ok(()),
+            n => to.write_all(&buffer[..n])?,
         }
-        Some(_) => return Err(invalid("the client did not say hello")),
-    }
-    while let Some(message) = receive(from)? {
-        let Message::Request { id, action } = message else {
-            return Err(invalid("a client may only send requests"));
-        };
-        let error = match serde_json::from_value::<Action>(action) {
-            Ok(_) => "not done yet".to_string(),
-            Err(e) => format!("no such action: {e}"),
-        };
-        send(to, &Message::Failed { id, error })?;
-    }
-    Ok(())
-}
-
-fn send(to: &mut impl Write, message: &Message) -> io::Result<()> {
-    message.to_frame()?.write(to)?;
-    to.flush()
-}
-
-fn receive(from: &mut impl Read) -> io::Result<Option<Message>> {
-    let Some(frame) = Frame::read(from)? else {
-        return Ok(None);
-    };
-    if frame.kind != Kind::Message || frame.stream != CONTROL {
-        return Err(invalid("there are no open streams"));
-    }
-    Ok(Some(Message::from_frame(&frame)?))
-}
-
-fn invalid(what: impl Into<String>) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, what.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn talk(messages: &[Message]) -> (io::Result<()>, Vec<Message>) {
-        let mut input = vec![];
-        for m in messages {
-            send(&mut input, m).unwrap();
-        }
-        let mut output = vec![];
-        let result = serve(&mut &input[..], &mut output);
-        let mut from = &output[..];
-        let mut answers = vec![];
-        while let Some(m) = receive(&mut from).unwrap() {
-            answers.push(m);
-        }
-        (result, answers)
-    }
-
-    const HELLO: Message = Message::Hello { version: VERSION };
-
-    #[test]
-    fn an_unknown_action_does_not_end_the_connection() {
-        let unknown = Message::Request {
-            id: 1,
-            action: json!({"name": "moon.land"}),
-        };
-        let known = Message::request(2, &Action::SessionList).unwrap();
-        let (result, answers) = talk(&[HELLO, unknown, known]);
-        result.unwrap();
-        assert_eq!(answers[0], HELLO);
-        assert!(
-            matches!(&answers[1], Message::Failed { id: 1, error } if error.contains("no such action"))
-        );
-        assert!(matches!(&answers[2], Message::Failed { id: 2, .. }));
-    }
-
-    #[test]
-    fn another_version_is_refused() {
-        let (result, _) = talk(&[Message::Hello {
-            version: VERSION + 1,
-        }]);
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        to.flush()?;
     }
 }

@@ -6,11 +6,12 @@ use crate::keys::Flags;
 use crate::parser::{Csi, Handler, Parser, StringKind};
 use crate::reply::{ModeState, Reply};
 use crate::style::{Color, Rgb, Style, Table};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Size {
     pub columns: usize,
     pub rows: usize,
@@ -19,8 +20,9 @@ pub struct Size {
     pub cell_height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Colors {
+    #[serde(with = "crate::snapshot::palette")]
     pub palette: [Rgb; 256],
     pub foreground: Rgb,
     pub background: Rgb,
@@ -54,7 +56,8 @@ impl Colors {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Bell,
-    Title(String),
+    /// There is a new `Terminal::title`.
+    Title,
     /// The program puts text on the clipboard (OSC 52). Reading it is never
     /// answered here: that needs a person's yes.
     Copy(String),
@@ -65,8 +68,12 @@ const MAX_EVENTS: usize = 64;
 const MAX_TITLE: usize = 1024;
 /// Code points in one character.
 const MAX_CLUSTER: usize = 32;
+pub(crate) const MAX_STYLES: usize = 1 << 18;
+pub(crate) const MAX_CLUSTERS: usize = 1 << 16;
+/// Lines of history anyone may ask for.
+pub const MAX_HISTORY: usize = 1_000_000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorShape {
     #[default]
     Block,
@@ -75,7 +82,7 @@ pub enum CursorShape {
 }
 
 /// What the mouse tells the program.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mouse {
     #[default]
     Off,
@@ -85,7 +92,7 @@ pub enum Mouse {
 }
 
 /// The modes others need to know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Modes {
     pub cursor_keys: bool,
     pub show_cursor: bool,
@@ -128,7 +135,7 @@ impl Default for Modes {
 }
 
 /// What a program has asked of the keyboard, and what to go back to.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 struct Keyboard {
     flags: Flags,
     before: Vec<Flags>,
@@ -162,7 +169,7 @@ impl Keyboard {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 struct Cursor {
     at: Position,
     /// The last column is written: the next character begins a new line.
@@ -175,11 +182,13 @@ struct Cursor {
     origin: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Terminal {
     parser: Parser,
     state: State,
 }
 
+#[derive(Serialize, Deserialize)]
 struct State {
     size: Size,
     main: Grid,
@@ -202,7 +211,11 @@ struct State {
     theme: Colors,
     last_char: Option<char>,
     reversals: u64,
+    title: String,
+    // what is left for others to take is not a part of the picture
+    #[serde(skip)]
     replies: Vec<u8>,
+    #[serde(skip)]
     events: Vec<Event>,
 }
 
@@ -211,7 +224,7 @@ impl Terminal {
         let size = sane(size);
         let state = State {
             size,
-            main: Grid::new(size.columns, size.rows, history),
+            main: Grid::new(size.columns, size.rows, history.min(MAX_HISTORY)),
             alternate: Grid::new(size.columns, size.rows, 0),
             on_alternate: false,
             cursor: Cursor::default(),
@@ -222,12 +235,13 @@ impl Terminal {
             keyboards: Default::default(),
             cursor_shape: CursorShape::default(),
             cursor_blinks: true,
-            styles: Table::new(1 << 18),
-            clusters: Table::new(1 << 16),
+            styles: Table::new(MAX_STYLES),
+            clusters: Table::new(MAX_CLUSTERS),
             theme: colors.clone(),
             colors,
             last_char: None,
             reversals: 0,
+            title: String::new(),
             replies: vec![],
             events: vec![],
         };
@@ -291,6 +305,82 @@ impl Terminal {
         &self.state.colors
     }
 
+    /// What the program calls itself (OSC 0 and 2); as a rule nothing.
+    pub fn title(&self) -> &str {
+        &self.state.title
+    }
+
+    /// Other colours of the window. Those a program has set stay.
+    pub fn set_theme(&mut self, theme: Colors) {
+        let State {
+            colors, theme: old, ..
+        } = &mut self.state;
+        let pairs = [
+            (&mut colors.foreground, old.foreground, theme.foreground),
+            (&mut colors.background, old.background, theme.background),
+            (&mut colors.cursor, old.cursor, theme.cursor),
+        ];
+        let palette = colors
+            .palette
+            .iter_mut()
+            .zip(old.palette)
+            .zip(theme.palette);
+        let all = palette.map(|((color, old), new)| (color, old, new));
+        for (color, old, new) in all.chain(pairs) {
+            if *color == old {
+                *color = new;
+            }
+        }
+        self.state.theme = theme;
+    }
+
+    /// Whether a terminal that came from elsewhere can be used: whoever sent
+    /// it must not be able to make it panic.
+    pub(crate) fn is_sound(&self) -> bool {
+        let State {
+            size,
+            main,
+            alternate,
+            cursor,
+            saved,
+            margins,
+            tabs,
+            keyboards,
+            styles,
+            clusters,
+            title,
+            ..
+        } = &self.state;
+        let (columns, rows) = (size.columns, size.rows);
+        let (style_count, cluster_count) = (styles.parts().0.len(), clusters.parts().0.len());
+        let known = |id: StyleId| (id.0 as usize) < style_count;
+        self.parser.is_sound()
+            && *size == sane(*size)
+            && [main, alternate].iter().all(|g| g.is_sound(columns, rows))
+            && main.rows().chain(alternate.rows()).all(|row| {
+                row.cells().iter().all(|cell| {
+                    let glyph = match cell.glyph {
+                        Glyph::Cluster(id) => (id as usize) < cluster_count,
+                        _ => true,
+                    };
+                    glyph && known(cell.style)
+                })
+            })
+            && [cursor, &saved[0], &saved[1]]
+                .iter()
+                .all(|c| c.at.x < columns && c.at.y < rows && known(c.style_id))
+            && margins.0 <= margins.1
+            && margins.1 < rows
+            && tabs.len() == columns
+            && keyboards.iter().all(|k| k.before.len() <= Keyboard::MAX)
+            && title.chars().count() <= MAX_TITLE
+            && clusters
+                .parts()
+                .0
+                .iter()
+                .all(|text| text.chars().count() <= MAX_CLUSTER)
+    }
+
     pub fn style(&self, id: StyleId) -> &Style {
         self.state.styles.get(id.0)
     }
@@ -341,6 +431,11 @@ fn sane(size: Size) -> Size {
 
 fn tabs(columns: usize) -> Vec<bool> {
     (0..columns).map(|x| x % 8 == 0 && x > 0).collect()
+}
+
+/// Marks that turn the direction of text: a title could look like another.
+fn turns_text(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Can `c` belong to the character before it? A quick no for nearly all text.
@@ -872,8 +967,9 @@ impl State {
         };
         match code {
             0 | 2 => {
-                let title = rest.chars().filter(|c| !c.is_control());
-                self.event(Event::Title(title.take(MAX_TITLE).collect()));
+                let title = rest.chars().filter(|&c| !c.is_control() && !turns_text(c));
+                self.title = title.take(MAX_TITLE).collect();
+                self.event(Event::Title);
             }
             4 => {
                 let mut parts = rest.split(';');

@@ -5,8 +5,9 @@ use crate::frame::{CONTROL, Frame, Kind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Both sides must speak the same version.
-pub const VERSION: u32 = 1;
+/// Both sides must speak the same version. A snapshot of a terminal is a part
+/// of the protocol too: when its layout changes, this number does.
+pub const VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

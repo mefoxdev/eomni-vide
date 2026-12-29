@@ -4,6 +4,8 @@
 //! OSC 66 a program names the width and the scale itself. So a cell does not
 //! guess from its neighbours, it knows which part of which block it is.
 
+use serde::{Deserialize, Serialize};
+
 /// What a cell shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Glyph {
@@ -15,7 +17,7 @@ pub enum Glyph {
 }
 
 /// Index into the grid's table of styles; 0 is the default style.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StyleId(pub u32);
 
 /// The place of a cell inside the block its character covers.

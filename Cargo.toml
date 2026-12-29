@@ -20,9 +20,10 @@ omni-term = { path = "crates/omni-term" }
 async-channel = "2"
 image = { version = "0.25", default-features = false }
 parking_lot = "0.12"
-rustix = { version = "1", features = ["process", "pty", "stdio", "termios"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rustix = { version = "1", features = ["event", "net", "process", "pty", "stdio", "termios"] }
 raw-window-handle = "0.6"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 unicode-segmentation = "1"
 unicode-width = "0.2"

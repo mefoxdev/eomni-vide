@@ -3,6 +3,7 @@
 //! Many streams share one connection. Stream 0 carries messages, the others
 //! carry raw bytes of terminals and files.
 
+use crate::action::Size;
 use std::io::{self, ErrorKind, Read, Write};
 
 /// The other side may be a hostile server: nothing larger is ever allocated.
@@ -16,20 +17,35 @@ const HEADER: usize = 9;
 pub enum Kind {
     /// JSON of a `Message`, on the control stream only.
     Message = 1,
-    /// Raw bytes of a stream.
+    /// Raw bytes of a stream: to the client what a program has written, to the
+    /// daemon what is typed.
     Data = 2,
     /// The receiver is ready for so many more bytes of a stream (u32), so that
     /// a flood in one tab does not hold up the others.
     Credit = 3,
-    /// No more data will come in this stream.
+    /// The stream is over: the session has ended, or the window has gone.
     Close = 4,
+    /// The terminal has another size from this byte on: a [`Size`].
+    Resize = 5,
+    /// A part of a snapshot of the terminal.
+    Snapshot = 6,
+    /// The snapshot is whole and takes the place of all that came before.
+    Restore = 7,
 }
 
 impl Kind {
     fn from_byte(byte: u8) -> Option<Kind> {
-        [Kind::Message, Kind::Data, Kind::Credit, Kind::Close]
-            .into_iter()
-            .find(|k| *k as u8 == byte)
+        [
+            Kind::Message,
+            Kind::Data,
+            Kind::Credit,
+            Kind::Close,
+            Kind::Resize,
+            Kind::Snapshot,
+            Kind::Restore,
+        ]
+        .into_iter()
+        .find(|k| *k as u8 == byte)
     }
 }
 
@@ -40,17 +56,43 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
+/// Writes a frame in one piece: a key and its echo are not to wait for a
+/// second call.
+pub fn write(to: &mut impl Write, stream: u32, kind: Kind, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(invalid("the frame is too long"));
+    }
+    let mut frame = Vec::with_capacity(HEADER + payload.len());
+    frame.extend((payload.len() as u32).to_le_bytes());
+    frame.extend(stream.to_le_bytes());
+    frame.push(kind as u8);
+    frame.extend_from_slice(payload);
+    to.write_all(&frame)
+}
+
+impl Size {
+    pub fn to_bytes(self) -> [u8; 8] {
+        let [[a, b], [c, d], [e, f], [g, h]] =
+            [self.columns, self.rows, self.cell_width, self.cell_height].map(u16::to_le_bytes);
+        [a, b, c, d, e, f, g, h]
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Size> {
+        let &[a, b, c, d, e, f, g, h] = bytes else {
+            return None;
+        };
+        Some(Size {
+            columns: u16::from_le_bytes([a, b]),
+            rows: u16::from_le_bytes([c, d]),
+            cell_width: u16::from_le_bytes([e, f]),
+            cell_height: u16::from_le_bytes([g, h]),
+        })
+    }
+}
+
 impl Frame {
     pub fn write(&self, to: &mut impl Write) -> io::Result<()> {
-        if self.payload.len() > MAX_PAYLOAD {
-            return Err(invalid("the frame is too long"));
-        }
-        let mut header = [0; HEADER];
-        header[..4].copy_from_slice(&(self.payload.len() as u32).to_le_bytes());
-        header[4..8].copy_from_slice(&self.stream.to_le_bytes());
-        header[8] = self.kind as u8;
-        to.write_all(&header)?;
-        to.write_all(&self.payload)
+        write(to, self.stream, self.kind, &self.payload)
     }
 
     /// The next frame; None: the other side closed the connection between
@@ -115,6 +157,18 @@ mod tests {
         assert_eq!(Frame::read(&mut from).unwrap(), Some(first));
         assert_eq!(Frame::read(&mut from).unwrap(), Some(second));
         assert_eq!(Frame::read(&mut from).unwrap(), None);
+    }
+
+    #[test]
+    fn a_size_survives_a_frame() {
+        let size = Size {
+            columns: 300,
+            rows: 24,
+            cell_width: 9,
+            cell_height: 18,
+        };
+        assert_eq!(Size::from_bytes(&size.to_bytes()), Some(size));
+        assert_eq!(Size::from_bytes(&[1, 2, 3]), None);
     }
 
     #[test]

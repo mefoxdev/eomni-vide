@@ -1,14 +1,15 @@
 //! How a cell looks, and the tables that keep a cell small: a style or a
 //! cluster is stored once, cells hold its number.
 
+use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Color {
     #[default]
     Default,
@@ -16,7 +17,7 @@ pub enum Color {
     Rgb(Rgb),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Underline {
     #[default]
     None,
@@ -27,7 +28,7 @@ pub enum Underline {
     Dashed,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Style {
     pub foreground: Color,
     pub background: Color,
@@ -231,6 +232,34 @@ impl<T: Clone + Default + Eq + Hash> Table<T> {
             self.items[id as usize] = T::default();
         }
         self.collect_at = (self.index.len() * 2).max(COLLECT_FROM).min(self.limit);
+    }
+
+    /// The items by number and the numbers that are free.
+    pub(crate) fn parts(&self) -> (&[T], &[u32]) {
+        (&self.items, &self.free)
+    }
+
+    /// A table out of its parts; None: they make no sense.
+    pub(crate) fn from_parts(items: Vec<T>, free: Vec<u32>, limit: usize) -> Option<Table<T>> {
+        let numbers = 1..items.len() as u32;
+        if items.first() != Some(&T::default())
+            || items.len() > limit
+            || !free.iter().all(|id| numbers.contains(id))
+        {
+            return None;
+        }
+        let mut used = vec![true; items.len()];
+        free.iter().for_each(|&id| used[id as usize] = false);
+        let in_use = items.iter().zip(0..).filter(|(_, id)| used[*id as usize]);
+        let index = in_use.map(|(item, id)| (item.clone(), id)).collect();
+        let collect_at = COLLECT_FROM.max(items.len()).min(limit);
+        Some(Table {
+            items,
+            index,
+            free,
+            limit,
+            collect_at,
+        })
     }
 
     /// For marking what is in use.

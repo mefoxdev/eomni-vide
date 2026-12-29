@@ -19,19 +19,83 @@ pub enum Risk {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "name")]
 pub enum Action {
+    /// Gives `sessions`: a list of [`SessionInfo`].
     #[serde(rename = "session.list")]
     SessionList,
-    /// Opens a shell in a new terminal on the machine of the daemon.
+    /// Starts a program in a new terminal on the machine of the daemon. Gives
+    /// `session`: its number.
     #[serde(rename = "session.open")]
-    SessionOpen { columns: u16, rows: u16 },
-    #[serde(rename = "session.resize")]
-    SessionResize {
+    SessionOpen(Open),
+    /// The terminal comes in the stream of this number, which the client has
+    /// chosen: first a snapshot, then all that changes.
+    #[serde(rename = "session.attach")]
+    SessionAttach {
         session: u64,
-        columns: u16,
-        rows: u16,
+        stream: u32,
+        theme: Theme,
+        /// What the client sends in the stream is typed in the terminal.
+        input: bool,
     },
+    #[serde(rename = "session.resize")]
+    SessionResize { session: u64, size: Size },
+    /// Ends the session and what runs in it.
     #[serde(rename = "session.close")]
     SessionClose { session: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Open {
+    pub size: Size,
+    /// How many lines to keep above the screen.
+    pub history: u32,
+    pub theme: Theme,
+    /// The program and its arguments. None: the shell of the person.
+    #[serde(default)]
+    pub program: Option<Vec<String>>,
+    /// All of its variables. None: those of the daemon.
+    #[serde(default)]
+    pub environment: Option<Vec<(String, String)>>,
+    /// Where it starts. None: at home.
+    #[serde(default)]
+    pub directory: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub columns: u16,
+    pub rows: u16,
+    /// In pixels, for programs that draw pictures.
+    pub cell_width: u16,
+    pub cell_height: u16,
+}
+
+/// The colours of the window: a program may ask for them. Each is `0xRRGGBB`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Theme {
+    pub palette: [u32; 16],
+    pub foreground: u32,
+    pub background: u32,
+    pub cursor: u32,
+}
+
+/// Who has opened a session. Only the daemon says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Opener {
+    Person,
+    Agent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub session: u64,
+    pub by: Opener,
+    /// How many windows show it now.
+    pub windows: usize,
+    /// The program it was opened with.
+    pub program: String,
+    /// What would be lost with the session. None: a shell that waits.
+    pub running: Option<String>,
 }
 
 impl Action {
@@ -39,7 +103,15 @@ impl Action {
     pub fn risk(&self) -> Risk {
         match self {
             Action::SessionList => Risk::Look,
-            Action::SessionOpen { .. } | Action::SessionResize { .. } => Risk::Change,
+            Action::SessionAttach { input: false, .. } => Risk::Look,
+            // whoever types in a shell can do anything
+            Action::SessionAttach { input: true, .. } => Risk::Danger,
+            Action::SessionOpen(open) => match (&open.program, &open.environment) {
+                (None, None) => Risk::Change,
+                // a program can be any command, and so can a variable
+                _ => Risk::Danger,
+            },
+            Action::SessionResize { .. } => Risk::Change,
             // what runs in it is lost
             Action::SessionClose { .. } => Risk::Danger,
         }
@@ -53,13 +125,37 @@ mod tests {
 
     #[test]
     fn the_json_of_an_action_is_fixed() {
-        let action = Action::SessionOpen {
-            columns: 80,
-            rows: 24,
+        let theme = Theme {
+            palette: [1; 16],
+            foreground: 0xcdd6f4,
+            background: 2,
+            cursor: 3,
         };
-        let value = json!({"name": "session.open", "columns": 80, "rows": 24});
-        assert_eq!(serde_json::to_value(&action).unwrap(), value);
+        let action = Action::SessionOpen(Open {
+            size: Size {
+                columns: 80,
+                rows: 24,
+                cell_width: 9,
+                cell_height: 18,
+            },
+            history: 10_000,
+            theme,
+            program: None,
+            environment: None,
+            directory: None,
+        });
+        let value = json!({
+            "name": "session.open",
+            "size": {"columns": 80, "rows": 24, "cell_width": 9, "cell_height": 18},
+            "history": 10_000,
+            "theme": {
+                "palette": vec![1; 16], "foreground": 0xcdd6f4, "background": 2, "cursor": 3,
+            },
+        });
         assert_eq!(serde_json::from_value::<Action>(value).unwrap(), action);
+        let there = serde_json::to_value(&action).unwrap();
+        assert_eq!(serde_json::from_value::<Action>(there).unwrap(), action);
+        assert_eq!(action.risk(), Risk::Change);
         assert_eq!(
             serde_json::to_value(Action::SessionList).unwrap(),
             json!({"name": "session.list"})

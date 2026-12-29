@@ -4,6 +4,8 @@
 //! with UTF-8 and with subparameters after a colon. Any input is fine: what is
 //! unknown or too long is skipped to its end and costs no memory.
 
+use serde::{Deserialize, Serialize};
+
 /// What a sequence turns into.
 pub trait Handler {
     /// Text without control characters, in pieces of any size.
@@ -17,7 +19,7 @@ pub trait Handler {
     fn string(&mut self, kind: StringKind, data: &[u8]);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StringKind {
     Osc,
     Dcs,
@@ -29,7 +31,7 @@ pub enum StringKind {
 pub const MAX_PARAMS: usize = 32;
 
 /// `CSI prefix params intermediate last`; 0 stands for a missing byte.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Csi {
     pub prefix: u8,
     pub intermediate: u8,
@@ -90,7 +92,7 @@ impl Csi {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum State {
     #[default]
     Ground,
@@ -107,7 +109,7 @@ enum State {
     StringEscape(StringKind),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Parser {
     state: State,
     csi: Csi,
@@ -128,6 +130,13 @@ const DEL: u8 = 0x7f;
 impl Parser {
     /// A longer OSC, DCS or APC string is dropped whole.
     pub const MAX_STRING: usize = 1 << 20;
+
+    /// Whether a parser that came from elsewhere can be used.
+    pub(crate) fn is_sound(&self) -> bool {
+        self.csi.len <= MAX_PARAMS
+            && self.string.len() <= Self::MAX_STRING
+            && self.partial.len() < 4
+    }
 
     pub fn feed(&mut self, mut bytes: &[u8], to: &mut impl Handler) {
         while let Some(&first) = bytes.first() {

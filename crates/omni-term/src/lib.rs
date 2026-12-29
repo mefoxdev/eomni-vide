@@ -13,5 +13,6 @@ pub mod layer;
 pub mod mouse;
 pub mod parser;
 pub mod reply;
+pub mod snapshot;
 pub mod style;
 pub mod terminal;
