@@ -2002,8 +2002,12 @@ mod tests {
             // the program goes on, and nobody has made it narrow
             room.desk.resize(Rect { width: 5, ..narrow }, (0, 0));
             room.desk.resize(narrow, (0, 0));
-            room.desk.list();
-            assert_eq!(room.desk.sessions[0].running.as_deref(), Some("sleep"));
+            // the shell has a child a moment before that is `sleep`
+            let begun = Instant::now();
+            while room.desk.sessions[0].running.as_deref() != Some("sleep") {
+                assert!(begun.elapsed() < Duration::from_secs(20));
+                room.desk.list();
+            }
             assert_eq!(columns(room.desk.terminal(1, 0).unwrap()), before);
             // a bell under it is marked at the tab
             type_in(room.desk.terminal(1, 0).unwrap(), "\u{3}printf '\\a'");
