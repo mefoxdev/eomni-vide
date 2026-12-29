@@ -2,10 +2,13 @@
 //!
 //! Each glyph is drawn by itself in the place of its cell: a line shaped as a
 //! whole would drift off the grid. What a character looks like is asked once.
+//! Lines, blocks and the signs of Powerline do not come from a font: see
+//! [`crate::boxes`].
 
+use crate::boxes;
 use gpui::{
-    Bounds, Corners, FontId, GlyphId, Hsla, Pixels, Point, RenderImage, SharedString, Size,
-    TextRun, UnderlineStyle, Window, fill, font, outline, point, px, size,
+    App, Bounds, Corners, FontId, GlyphId, Hsla, Pixels, Point, RenderImage, SharedString, Size,
+    TextRun, TransformationMatrix, UnderlineStyle, Window, fill, font, outline, point, px, size,
 };
 use omni_term::cell::{Cell, Glyph};
 use omni_term::layer::Layer;
@@ -55,12 +58,43 @@ pub struct Picture {
 pub struct Frame {
     fills: Vec<(Bounds<Pixels>, Hsla)>,
     glyphs: Vec<(Point<Pixels>, Piece, Hsla)>,
+    /// Characters that are drawn by ourselves, under the glyphs.
+    shapes: Vec<Shape>,
+    /// Those that are made of too many pieces for that.
+    signs: Vec<(Shape, Sign)>,
     lines: Vec<(Point<Pixels>, Pixels, Underline, Hsla)>,
     outline: Option<(Bounds<Pixels>, Hsla)>,
     pub cursor: Option<Bounds<Pixels>>,
     /// Some characters are still to be found in the fonts.
     pub unfinished: bool,
 }
+
+/// A rectangle in whole pixels of the screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shape {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: Hsla,
+}
+
+/// A character as a mask. GPUI keeps the mask by this name and by its size.
+#[derive(Clone)]
+struct Sign {
+    name: SharedString,
+    svg: Rc<str>,
+}
+
+/// How a character that is drawn by ourselves is painted.
+#[derive(Clone)]
+enum Drawn {
+    Parts(Rc<[boxes::Part]>),
+    Sign(Sign),
+}
+
+/// More pieces than this cost more than a mask.
+const MOST_PARTS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Piece {
@@ -85,6 +119,9 @@ pub struct Painter {
     /// For each of the four variants of the font.
     known: [HashMap<Text, Rc<[Piece]>>; 4],
     ascii: [Vec<Option<Rc<[Piece]>>>; 4],
+    /// What the characters that are drawn by ourselves are made of, for cells
+    /// of the present size.
+    boxes: HashMap<char, Drawn>,
     /// Time this frame has spent on characters not seen before.
     searched: Duration,
 }
@@ -125,6 +162,7 @@ impl Painter {
             metrics: None,
             known: Default::default(),
             ascii: std::array::from_fn(|_| vec![None; 128]),
+            boxes: HashMap::new(),
             searched: Duration::ZERO,
         }
     }
@@ -154,7 +192,69 @@ impl Painter {
             dot: px(1. / scale),
         };
         (self.scale, self.metrics) = (scale, Some(metrics));
+        self.boxes.clear();
         metrics
+    }
+
+    /// So many pixels of the screen.
+    fn dots(&self, length: Pixels) -> i32 {
+        (f32::from(length) * self.scale).round() as i32
+    }
+
+    /// Draws a character by ourselves in the cell at this place. False: it is
+    /// one for a font.
+    fn draw_box(
+        &mut self,
+        c: char,
+        at: Point<Pixels>,
+        cell: Size<Pixels>,
+        color: Hsla,
+        frame: &mut Frame,
+    ) -> bool {
+        if !boxes::is_drawn(c) {
+            return false;
+        }
+        let (width, height) = (self.dots(cell.width), self.dots(cell.height));
+        let (left, top) = (self.dots(at.x), self.dots(at.y));
+        let draw = || {
+            let parts = boxes::draw(c, width, height);
+            if parts.len() <= MOST_PARTS {
+                return Drawn::Parts(parts.into());
+            }
+            Drawn::Sign(Sign {
+                name: format!("omniterm box {:x}", c as u32).into(),
+                svg: boxes::mask(&parts, width, height).into(),
+            })
+        };
+        let place = |part: &boxes::Part, color| Shape {
+            left: left + part.left,
+            top: top + part.top,
+            right: left + part.right,
+            bottom: top + part.bottom,
+            color,
+        };
+        match self.boxes.entry(c).or_insert_with(draw) {
+            Drawn::Parts(parts) => {
+                for part in parts.iter() {
+                    let color = match part.cover {
+                        255 => color,
+                        cover => color.opacity(f32::from(cover) / 255.),
+                    };
+                    frame.shape(place(part, color));
+                }
+            }
+            Drawn::Sign(sign) => {
+                let whole = boxes::Part {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                    cover: 255,
+                };
+                frame.signs.push((place(&whole, color), sign.clone()));
+            }
+        }
+        true
     }
 
     /// How to draw a character. None: ask again in the next frame.
@@ -329,6 +429,12 @@ impl Painter {
                 let Some(text) = text_of(c, terminal) else {
                     continue;
                 };
+                if let Text::Char(char) = text
+                    && c.part.width() == 1
+                    && self.draw_box(char, point(left, top), cell, ink, &mut frame)
+                {
+                    continue;
+                }
                 let Some(pieces) = self.pieces(text, look.bold, look.italic, window) else {
                     frame.unfinished = true;
                     continue;
@@ -377,6 +483,19 @@ impl Painter {
         frame.glyphs.append(&mut glyphs);
         let place = Bounds::new(cursor.origin, size(width, cursor.size.height));
         frame.fills.push((place, hsla(paper)));
+        // and over the lines, which are over the fills
+        let over = Shape {
+            left: self.dots(place.left()),
+            top: self.dots(place.top()),
+            right: self.dots(place.right()),
+            bottom: self.dots(place.bottom()),
+            color: hsla(paper),
+        };
+        frame.signs.retain(|(sign, _)| {
+            let is_beside = sign.right <= over.left || over.right <= sign.left;
+            is_beside || sign.bottom <= over.top || over.bottom <= sign.top
+        });
+        frame.shapes.push(over);
         let origin = point(
             cursor.left(),
             cursor.top() + metrics.baseline + metrics.dot * 2.,
@@ -391,6 +510,7 @@ impl Painter {
         pictures: &[Picture],
         bounds: Bounds<Pixels>,
         window: &mut Window,
+        cx: &App,
     ) {
         let Some(metrics) = self.metrics else {
             return;
@@ -416,6 +536,17 @@ impl Painter {
                     }
                 }
                 Layer::Text => {
+                    for shape in &frame.shapes {
+                        window.paint_quad(fill(shape.place(metrics), shape.color));
+                    }
+                    for (shape, Sign { name, svg }) in &frame.signs {
+                        let (place, svg) = (shape.place(metrics), Some(svg.as_bytes()));
+                        let as_it_is = TransformationMatrix::unit();
+                        let color = shape.color;
+                        let painted =
+                            window.paint_svg(place, name.clone(), svg, as_it_is, color, cx);
+                        keep(&mut failed, painted);
+                    }
                     for (origin, piece, color) in &frame.glyphs {
                         let Piece { font, glyph, .. } = *piece;
                         let painted = if piece.is_emoji {
@@ -448,7 +579,29 @@ impl Painter {
     }
 }
 
+impl Shape {
+    fn place(&self, metrics: Metrics) -> Bounds<Pixels> {
+        let dots = |count: i32| metrics.dot * count as f32;
+        let origin = point(dots(self.left), dots(self.top));
+        Bounds::from_corners(origin, point(dots(self.right), dots(self.bottom)))
+    }
+}
+
 impl Frame {
+    /// A line through many cells is one long rectangle.
+    fn shape(&mut self, new: Shape) {
+        // the last few: a double line has two of them in each cell
+        let last = self.shapes.iter_mut().rev().take(4);
+        let same = |old: &&mut Shape| {
+            let old = (old.right, old.top, old.bottom, old.color);
+            old == (new.left, new.top, new.bottom, new.color)
+        };
+        match last.into_iter().find(same) {
+            Some(old) => old.right = new.right,
+            None => self.shapes.push(new),
+        }
+    }
+
     fn fill(
         &mut self,
         fill: Option<(usize, usize, Hsla)>,

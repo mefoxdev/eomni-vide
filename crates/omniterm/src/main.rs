@@ -2,6 +2,7 @@
 //! window. It knows nothing of omni, the platform, which is a program like
 //! any other in it.
 
+mod boxes;
 mod demo;
 mod frames;
 mod keyboard;

@@ -491,7 +491,9 @@ impl Render for TerminalView {
                         let (painter, pictures) = (view.painter.clone(), view.pictures.clone());
                         let handler = ElementInputHandler::new(bounds, drawn.clone());
                         window.handle_input(&focus, handler, cx);
-                        painter.borrow().paint(&frame, &pictures, bounds, window);
+                        painter
+                            .borrow()
+                            .paint(&frame, &pictures, bounds, window, cx);
                         listen(&drawn, hitbox, window);
                         drawn.update(cx, |view, _| {
                             if let Some(frames) = &mut view.frames {
