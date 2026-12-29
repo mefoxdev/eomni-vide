@@ -404,9 +404,16 @@ mod tests {
         };
         let script = "exec grep -E '^Sig(Ign|Blk)' /proc/self/status";
         let pty = Pty::open(command(script), SIZE).unwrap();
-        let none = "0".repeat(16);
-        let expected = format!("SigBlk:\t{none}\r\nSigIgn:\t{none}\r\n");
-        assert_eq!(all(&pty).replace("        ", "\t"), expected);
+        // 32, 33 and with musl 34 are what libc keeps for its threads. It lets
+        // nobody change them, so they stay as whoever started all this has
+        // left them: GitHub Actions has them ignored.
+        let of_libc = 0b111_u64 << 31;
+        let told = all(&pty);
+        let masks = told.lines().map(|line| {
+            let mask = line.split_whitespace().next_back().unwrap();
+            u64::from_str_radix(mask, 16).unwrap() & !of_libc
+        });
+        assert_eq!(masks.collect::<Vec<_>>(), [0, 0], "{told}");
 
         // Ctrl+C ends a program that does nothing about it. It must run
         // already: a shell that is just about to start it would put the signal
