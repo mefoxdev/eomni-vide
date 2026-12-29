@@ -1,12 +1,16 @@
 //! omni and omniterm as one application: how `install.sh` puts them in their
 //! place and takes them away, and what the command `term` does then.
 //!
-//! omniterm is a script here that tells how it was called: no window opens.
+//! omniterm is a script here that tells how it was called: no window opens. And
+//! curl and wget are scripts that take the files of a release from a directory:
+//! nothing goes to the network.
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use omni_daemon::client::{Link, Session, wait};
 use omni_proto::{Arrangement, Open, Size, Theme};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -14,21 +18,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh");
 const WINDOW: &str = "#!/bin/sh\necho \"window: $*\"\n";
 /// All that the script needs besides a shell.
-const TOOLS: [&str; 11] = [
-    "cat",
-    "chmod",
-    "cp",
-    "dirname",
-    "ln",
-    "mkdir",
-    "mv",
-    "readlink",
-    "rm",
-    "rmdir",
-    "sha256sum",
-];
+const TOOLS: &str = "cat chmod cp dirname grep gzip head ln mkdir mktemp mv readlink rm rmdir sed \
+                     sha256sum sleep tail tar uname";
 
 /// A machine with nothing but this application, gone with the test.
 struct Machine {
@@ -43,13 +37,13 @@ impl Machine {
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         let name = format!("omni-app-test-{}-{number}", std::process::id());
         let root = std::env::temp_dir().join(name);
-        for name in ["tools", "home", "built/release", "other", "prefix"] {
+        for name in ["tools", "home", "built/release", "other", "prefix", "tmp"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
         // where the socket would be
         let mut private = fs::DirBuilder::new();
         private.mode(0o700).create(root.join("run")).unwrap();
-        for tool in TOOLS {
+        for tool in TOOLS.split_whitespace() {
             let mut places = ["/usr/bin", "/bin"].iter().map(|p| Path::new(p).join(tool));
             let real = places.find(|path| path.exists()).expect(tool);
             symlink(real, root.join("tools").join(tool)).unwrap();
@@ -79,6 +73,8 @@ impl Machine {
             ("HOME".into(), of("home")),
             ("XDG_RUNTIME_DIR".into(), of("run")),
             ("CARGO_TARGET_DIR".into(), of("built")),
+            ("TMPDIR".into(), of("tmp")),
+            ("SHELL".into(), "/usr/bin/zsh".into()),
         ]
     }
 
@@ -94,9 +90,8 @@ impl Machine {
     }
 
     fn script(&self, words: &[&str]) -> (String, i32) {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../install.sh");
         let prefix = self.root.join("prefix");
-        let own = [script, "--no-build", "--prefix", prefix.to_str().unwrap()];
+        let own = [SCRIPT, "--no-build", "--prefix", prefix.to_str().unwrap()];
         self.run(Path::new("/bin/sh"), &[&own, words].concat())
     }
 
@@ -244,6 +239,302 @@ fn elsewhere_term_opens_a_window() {
     fs::remove_file(machine.root.join("prefix/bin/omniterm")).unwrap();
     let (said, code) = term(&[]);
     assert!(code == 1 && said.contains("рядом с omni его нет"), "{said}");
+}
+
+/// Both of them give what is in `site`, as GitHub would: `latest` is a link to
+/// the last release there. Anything that is not HTTPS is a mistake.
+const CURL: &str = r#"#!/bin/sh
+case " $* " in *" --proto =https "*) ;; *) exit 99 ;; esac
+while [ $# -gt 1 ]; do [ "$1" != -o ] || out=$2; shift; done
+[ ! -e "$TMPDIR/../offline" ] || { echo "curl: (6) Could not resolve host" >&2; printf 000; exit 6; }
+file=${1#https://github.com/mefoxdev/eomni-vide/releases/}
+[ "$file" != "$1" ] || exit 98
+if cat "$TMPDIR/../site/$file" >"$out" 2>/dev/null; then printf 200; else printf 404; fi
+"#;
+const WGET: &str = r#"#!/bin/sh
+[ "$1" != --version ] || { echo "GNU Wget 1.25.0"; exit; }
+[ "$2" = -O ] || exit 99
+[ ! -e "$TMPDIR/../offline" ] || { echo "wget: unable to resolve host" >&2; exit 4; }
+file=${1#https://github.com/mefoxdev/eomni-vide/releases/}
+[ "$file" != "$1" ] || exit 98
+cat "$TMPDIR/../site/$file" >"$3" 2>/dev/null || { echo "ERROR 404: Not Found." >&2; exit 8; }
+[ ! -e "$TMPDIR/../unsafe" ] || echo "  Location: http://example.org/" >&2
+"#;
+
+impl Machine {
+    /// One without a build of its own, and with these programs to download with.
+    fn with(tools: &[(&str, &str)]) -> Machine {
+        let machine = Machine::new();
+        fs::remove_dir_all(machine.root.join("built")).unwrap();
+        fs::remove_dir(machine.root.join("prefix")).unwrap();
+        for (name, text) in tools {
+            machine.program(&format!("tools/{name}"), text);
+        }
+        machine
+    }
+
+    /// Makes a release. Each program in it tells its version.
+    fn release(&self, version: &str) {
+        let mut sums = String::new();
+        for name in ["omni", "omniterm"] {
+            let text = format!("#!/bin/sh\necho {name} {version} $*\n");
+            let files = [("LICENSE", 0o644, "words"), (name, 0o755, &text)];
+            sums += &self.archive(name, version, &files);
+        }
+        self.sums(version, &sums);
+        let latest = self.root.join("site/latest");
+        _ = fs::remove_dir_all(&latest);
+        fs::create_dir_all(&latest).unwrap();
+        let to = format!("../download/v{version}");
+        symlink(to, latest.join("download")).unwrap();
+    }
+
+    fn sums(&self, version: &str, text: &str) {
+        let path = format!("site/download/v{version}/SHA256SUMS");
+        fs::write(self.root.join(path), text).unwrap();
+    }
+
+    /// Gives its line for the checksums.
+    fn archive(&self, name: &str, version: &str, files: &[(&str, u32, &str)]) -> String {
+        let mut archive = tar::Builder::new(GzEncoder::new(vec![], Compression::fast()));
+        for (name, mode, text) in files {
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(*mode);
+            // a link has no text of its own
+            if let Some(to) = text.strip_prefix("->") {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                archive.append_link(&mut header, name, to).unwrap();
+            } else {
+                header.set_size(text.len() as u64);
+                archive
+                    .append_data(&mut header, name, text.as_bytes())
+                    .unwrap();
+            }
+        }
+        let bytes = archive.into_inner().unwrap().finish().unwrap();
+        let directory = self.root.join(format!("site/download/v{version}"));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{name}-{version}-x86_64-linux.tar.gz"));
+        fs::write(&path, bytes).unwrap();
+        self.sum(&path)
+    }
+
+    fn sum(&self, path: &Path) -> String {
+        let mut sum = Command::new("sha256sum");
+        sum.arg(path.file_name().unwrap())
+            .current_dir(path.parent().unwrap());
+        String::from_utf8(sum.output().unwrap().stdout).unwrap()
+    }
+
+    /// `curl … | sh -s -- words`, in this shell.
+    fn piped(&self, shell: &str, words: &[&str]) -> (String, i32) {
+        self.fed(shell, &fs::read(SCRIPT).unwrap(), words)
+    }
+
+    fn fed(&self, shell: &str, script: &[u8], words: &[&str]) -> (String, i32) {
+        let mut command = Command::new(shell);
+        command
+            .args(["-s", "--"])
+            .args(words)
+            .current_dir(&self.root);
+        command.env_clear().envs(self.variables());
+        command.stdin(Stdio::piped());
+        let output = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = output.spawn().unwrap();
+        // one that has given up does not read to the end
+        _ = child.stdin.take().unwrap().write_all(script);
+        let done = child.wait_with_output().unwrap();
+        let said = String::from_utf8([done.stdout, done.stderr].concat()).unwrap();
+        (said, done.status.code().unwrap())
+    }
+
+    /// Nothing was installed, and nothing is left of the attempt.
+    fn is_clean(&self) -> bool {
+        self.names("home").is_empty() && self.names("tmp").is_empty()
+    }
+
+    fn home(&self, name: &str, words: &[&str]) -> (String, i32) {
+        self.run(&self.root.join("home/.local/bin").join(name), words)
+    }
+}
+
+/// Those of this machine that a person may have as `sh`.
+fn shells() -> impl Iterator<Item = &'static str> {
+    let known = ["/bin/sh", "/bin/bash", "/bin/dash"].into_iter();
+    known.filter(|path| Path::new(path).exists())
+}
+
+#[test]
+fn a_release_is_installed_with_one_line() {
+    for shell in shells() {
+        for tools in [&[("curl", CURL)][..], &[("wget", WGET)]] {
+            let machine = Machine::with(tools);
+            machine.release("0.9.0");
+            let (said, code) = machine.piped(shell, &[]);
+            assert_eq!(code, 0, "{shell}: {said}");
+            assert_eq!(machine.home("omni", &["x"]).0, "omni 0.9.0 x\n");
+            assert_eq!(machine.home("term", &["x"]).0, "omni 0.9.0 x\n");
+            assert_eq!(machine.home("omniterm", &[]).0, "omniterm 0.9.0\n");
+            assert_eq!(
+                machine.names("home/.local/bin"),
+                ["omni", "omniterm", "term"]
+            );
+            // the line for the file of the shell is shown, and not written
+            let line = "    export PATH=\"$HOME/.local/bin:$PATH\"\n";
+            assert!(said.contains("~/.zshrc") && said.ends_with(line), "{said}");
+            assert_eq!(machine.names("home"), [".local"]);
+
+            // once more is an update, and an old release can be had by its name
+            machine.release("0.10.0");
+            assert_eq!(machine.piped(shell, &[]).1, 0);
+            assert_eq!(machine.home("omniterm", &[]).0, "omniterm 0.10.0\n");
+            assert_eq!(machine.piped(shell, &["--version", "v0.9.0"]).1, 0);
+            assert_eq!(machine.home("omni", &[]).0, "omni 0.9.0\n");
+
+            // a server has no use for a window
+            let (said, code) = machine.piped(shell, &["--only-omni"]);
+            assert_eq!(code, 0, "{said}");
+            assert_eq!(machine.names("home/.local/bin"), ["omni"]);
+            assert_eq!(machine.home("omni", &[]).0, "omni 0.10.0\n");
+            assert!(!said.contains("omniterm"), "{said}");
+
+            assert_eq!(machine.piped(shell, &["--remove"]).1, 0);
+            assert!(machine.names("home/.local/bin").is_empty());
+            assert!(machine.names("home/.local/share").is_empty());
+            assert!(machine.names("tmp").is_empty());
+        }
+    }
+}
+
+#[test]
+fn what_is_wrong_with_a_release_is_told_and_leaves_nothing() {
+    let machine = Machine::with(&[("curl", CURL)]);
+    let refuse = |words: &[&str], why: &str| {
+        let (said, code) = machine.piped("/bin/sh", words);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains(why), "{said}\nand not {why}");
+        assert!(machine.is_clean(), "{said}");
+    };
+    refuse(&[], "готовых сборок Omni ещё нет");
+    machine.release("0.1.0");
+    refuse(&["--version", "0.2.0"], "выпуска 0.2.0 нет");
+    refuse(&["--version", "../../x"], "версия пишется так");
+    refuse(&["--prefix"], "нужно значение");
+    fs::write(machine.root.join("offline"), "").unwrap();
+    refuse(&[], "Could not resolve host");
+    fs::remove_file(machine.root.join("offline")).unwrap();
+
+    // the archive is not the one that was meant
+    let good = [("omni", 0o755, "#!/bin/sh\n")];
+    let sum = machine.archive("omni", "0.1.0", &good);
+    refuse(&["--only-omni"], "не сходится");
+    let archive = machine
+        .root
+        .join("site/download/v0.1.0/omni-0.1.0-x86_64-linux.tar.gz");
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&archive, &bytes[..bytes.len() - 9]).unwrap();
+    machine.sums("0.1.0", &sum);
+    refuse(&["--only-omni"], "не сходится");
+    fs::remove_file(&archive).unwrap();
+    refuse(&["--only-omni"], "нет файла omni-0.1.0");
+    // it is, and there is no program in it
+    for (files, why) in [
+        ([("bin/omni", 0o755, "#!/bin/sh\n")], "не распаковался"),
+        ([("omni", 0o777, "->/bin/sh")], "не программа"),
+    ] {
+        machine.sums("0.1.0", &machine.archive("omni", "0.1.0", &files));
+        refuse(&["--only-omni"], why);
+    }
+    // it is, and it was cut before it was summed: half a program may run
+    let long = format!("#!/bin/sh\nexit\n{}", "#".repeat(9000));
+    machine.archive("omni", "0.1.0", &[("omni", 0o755, &long)]);
+    let bytes = fs::read(&archive).unwrap();
+    fs::write(&archive, &bytes[..bytes.len() - 20]).unwrap();
+    machine.sums("0.1.0", &machine.sum(&archive));
+    refuse(&["--only-omni"], "не распаковался");
+    // it does not run here
+    let foreign = [("omni", 0o755, "#!/no/such/loader\n")];
+    machine.sums("0.1.0", &machine.archive("omni", "0.1.0", &foreign));
+    refuse(&["--only-omni"], "omni здесь не запускается");
+    // the list is not what it should be
+    let sum = machine.archive("omni", "0.1.0", &good);
+    machine.sums("0.1.0", &sum);
+    refuse(&[], "нет omniterm для x86_64-linux");
+    for wrong in ["", "<html>", &sum[1..], &sum.replace("0.1.0", "0.1.0-rc")] {
+        machine.sums("0.1.0", wrong);
+        refuse(&[], "нет omni для x86_64-linux");
+    }
+    machine.sums("0.1.0", &sum.replace("0.1.0", "0.3.0"));
+    refuse(&["--version=0.1.0"], "лежит версия 0.3.0");
+
+    // another machine
+    machine.release("0.1.0");
+    for (system, kind, why) in [
+        ("Linux", "aarch64", "для aarch64 нет"),
+        ("Darwin", "x86_64", "только в Linux"),
+    ] {
+        let uname = machine.root.join("tools/uname");
+        fs::remove_file(&uname).unwrap();
+        let text = format!("#!/bin/sh\n[ $1 = -s ] && echo {system} || echo {kind}\n");
+        machine.program("tools/uname", &text);
+        refuse(&[], why);
+    }
+    fs::remove_file(machine.root.join("tools/curl")).unwrap();
+    machine.program(
+        "tools/uname",
+        "#!/bin/sh\n[ $1 = -s ] && echo Linux || echo x86_64\n",
+    );
+    refuse(&[], "нужен curl или wget");
+    // wget cannot be told to stay with HTTPS, but what it did can be seen
+    machine.program("tools/wget", WGET);
+    fs::write(machine.root.join("unsafe"), "").unwrap();
+    refuse(&[], "без шифрования");
+}
+
+/// omniterm may lack a library that comes later. Files of others stay as with
+/// a build from the sources.
+#[test]
+fn a_release_is_as_careful_as_a_build() {
+    let mut machine = Machine::with(&[("curl", CURL)]);
+    machine.release("0.1.0");
+    let of = |name: &str, text: &str| machine.archive(name, "0.1.0", &[(name, 0o755, text)]);
+    let sums =
+        of("omni", "#!/bin/sh\n") + &of("omniterm", "#!/bin/sh\necho no lib >&2; exit 127\n");
+    machine.sums("0.1.0", &sums);
+    machine.program("other/term", "other");
+    machine.path.push(machine.root.join("other"));
+    let (said, code) = machine.piped("/bin/sh", &[]);
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains("не запускается: no lib") && said.contains("занято"),
+        "{said}"
+    );
+    assert_eq!(machine.names("home/.local/bin"), ["omni", "omniterm"]);
+
+    let before = machine.read("home/.local/share/omni/installed");
+    machine.program("home/.local/bin/omniterm", "mine");
+    let (said, code) = machine.piped("/bin/sh", &[]);
+    assert!(code == 1 && said.contains("Ничего не изменено"), "{said}");
+    assert_eq!(machine.read("home/.local/bin/omniterm"), "mine");
+    assert_eq!(machine.read("home/.local/share/omni/installed"), before);
+    assert!(machine.names("tmp").is_empty());
+}
+
+/// The connection may break at any byte.
+#[test]
+fn a_part_of_the_script_does_nothing() {
+    let machine = Machine::with(&[("curl", CURL)]);
+    machine.release("0.1.0");
+    let script = fs::read(SCRIPT).unwrap();
+    let whole = script.len();
+    // up to the call of `main`, which is the last line
+    let last = whole - "main \"$@\"\n".len();
+    assert_eq!(&script[last..last + 4], b"main");
+    for end in (0..last).step_by(311).chain(last - 40..last + 4) {
+        machine.fed("/bin/sh", &script[..end], &[]);
+        assert!(machine.is_clean(), "after {end} bytes of {whole}");
+    }
 }
 
 /// The daemon of a machine. It ends with the test at the latest.
