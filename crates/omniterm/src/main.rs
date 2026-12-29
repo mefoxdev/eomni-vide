@@ -20,21 +20,26 @@ use keyboard::Keyboard;
 use omni_daemon::client::Session;
 use omni_proto::Size;
 use paint::Painter;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 use tabs::Tabs;
 
-const USAGE: &str = "usage: omniterm [options] [-e program arguments...]
-  --font NAME       the font, monospaced
-  --font-size PX    its size in pixels
-  --history LINES   how many lines to keep
-  --frames FILE     write down when each frame was drawn
-  --demo scroll     scroll a long text for 10 seconds and leave
-  --demo layers     show pictures under and over the text
+const USAGE: &str = "omniterm [ключи] [-e программа аргументы...]
 
-Sessions live on when the window is closed: the next window without -e shows
-those that nobody looks at.";
+  --font ИМЯ         шрифт, моноширинный
+  --font-size ЧИСЛО  его размер в пикселях
+  --history СТРОК    сколько строк хранить
+  -e ПРОГРАММА ...   открыть её вместо оболочки; ключи перед -e
+  --version
+
+  --frames ФАЙЛ      записать, когда нарисован каждый кадр
+  --demo scroll      10 секунд прокручивать текст и выйти
+  --demo layers      картинки под текстом и над ним
+
+Сессии живут и после закрытия окна: следующее окно без -e
+покажет те, на которые никто не смотрит.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Demo {
@@ -63,8 +68,22 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // GPUI would run without a window, and nobody would see why
+    if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|name| name.is_empty()) {
+        eprintln!(
+            "omniterm: здесь нет сеанса Wayland (нет переменной WAYLAND_DISPLAY), и окно открыть \
+             негде"
+        );
+        return ExitCode::FAILURE;
+    }
     gpui_platform::application().run(move |cx: &mut App| open(options, cx));
     ExitCode::SUCCESS
+}
+
+/// Says it and ends, also when nobody listens to the end.
+fn leave(text: &str) -> ! {
+    _ = writeln!(io::stdout(), "{text}");
+    std::process::exit(0);
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -81,31 +100,35 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             options.program = args.collect();
             break;
         }
-        if arg == "--help" {
-            println!("{USAGE}");
-            std::process::exit(0);
-        }
-        let value = args.next().ok_or(format!("{arg} needs a value"))?;
-        let wrong = || format!("{arg} cannot be {value}");
+        let mut value = || args.next().ok_or(format!("после {arg} нужно значение"));
+        let wrong = |value: String| format!("{arg} не может быть {value}");
         match arg.as_str() {
-            "--font" => options.font = value,
+            "--font" => options.font = value()?,
             "--font-size" => {
-                options.font_size = value
-                    .parse()
-                    .ok()
-                    .filter(|s| (4. ..=200.).contains(s))
-                    .ok_or_else(wrong)?;
+                let size = value()?;
+                let number = size.parse().ok().filter(|s| (4. ..=200.).contains(s));
+                options.font_size = number.ok_or_else(|| wrong(size))?;
             }
-            "--history" => options.history = value.parse().map_err(|_| wrong())?,
-            "--frames" => options.frames = Some(value.into()),
+            "--history" => {
+                let lines = value()?;
+                options.history = lines.parse().map_err(|_| wrong(lines))?;
+            }
+            "--frames" => options.frames = Some(value()?.into()),
             "--demo" => {
-                options.demo = Some(match value.as_str() {
-                    "scroll" => Demo::Scroll,
-                    "layers" => Demo::Layers,
-                    _ => return Err(wrong()),
+                options.demo = Some(match value()? {
+                    demo if demo == "scroll" => Demo::Scroll,
+                    demo if demo == "layers" => Demo::Layers,
+                    demo => return Err(wrong(demo)),
                 });
             }
-            _ => return Err(format!("unknown option {arg}")),
+            "-h" | "--help" => {
+                leave(USAGE);
+            }
+            "--version" => {
+                leave(concat!("omniterm ", env!("CARGO_PKG_VERSION")));
+            }
+            _ if arg.starts_with('-') => return Err(format!("нет такого ключа: {arg}")),
+            _ => return Err(format!("лишнее слово: {arg}. Программу открывает ключ -e")),
         }
     }
     Ok(options)
@@ -146,7 +169,7 @@ fn open(options: Options, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         if let Err(e) = opened.await {
-            eprintln!("omniterm: no window: {e:#}");
+            eprintln!("omniterm: окно не открылось: {e:#}");
             cx.update(|cx| cx.quit());
         }
     })

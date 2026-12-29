@@ -409,6 +409,12 @@ fn panes_are_wanted_from_the_omni_that_shows_the_terminal() {
         let mut answer = finish(asked.recv()).unwrap().unwrap();
         serde_json::from_value(answer["reach"].take()).unwrap()
     };
+    let reach = |link: &Link| -> Reach {
+        let mut answer = finish(link.ask(&Action::PaneReach).recv())
+            .unwrap()
+            .unwrap();
+        serde_json::from_value(answer["reach"].take()).unwrap()
+    };
     let (first, second) = (link(&daemon), link(&daemon));
     let numbers = [(); 2].map(|()| start(&first, "read x; exec sleep 20"));
     let shell = inside(&daemon, numbers[0]);
@@ -419,7 +425,15 @@ fn panes_are_wanted_from_the_omni_that_shows_the_terminal() {
     let shown = [&first, &second].map(|link| Session::attach(link, numbers[0], theme(), true));
     finish(second.sessions()).unwrap();
     assert_eq!(want(&shell, Arrangement::One), Reach::Unseen);
+    assert_eq!(reach(&shell), Reach::Unseen);
     let wishes = [&first, &second].map(|link| finish(link.serve_panes()).unwrap());
+    // to ask is not to wish
+    assert_eq!(
+        (reach(&shell), reach(&first)),
+        (Reach::Told, Reach::Outside)
+    );
+    assert!(finish(second.sessions()).is_ok());
+    assert!(wishes.iter().all(|wishes| wishes.is_empty()));
 
     // of two it is the one a person has typed in
     for (typed, wishes) in shown.iter().zip(&wishes) {

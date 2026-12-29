@@ -156,15 +156,14 @@ impl Daemon {
         false
     }
 
-    /// Tells the omni that shows this terminal that more of them are wanted
-    /// beside it. Several may show it: then it is the one typed in last.
-    fn want_panes(&self, terminal: Option<u64>, arrangement: Arrangement) -> Result<Reach, String> {
+    /// The session of this terminal, and the omni that shows it. Several may:
+    /// then it is the one typed in last. An error: there is none.
+    fn omni_at(&self, terminal: Option<u64>) -> Result<(u64, Arc<Client>), Reach> {
         let (session, clients) = {
             let state = self.state.lock();
             let mut sessions = state.sessions.values();
-            let Some(session) = sessions.find(|session| session.is_terminal(terminal)) else {
-                return Ok(Reach::Outside);
-            };
+            let is_it = |session: &&Arc<Session>| session.is_terminal(terminal);
+            let session = sessions.find(is_it).ok_or(Reach::Outside)?;
             (session.number, state.clients.clone())
         };
         let shown = clients.iter().filter_map(|client| {
@@ -176,8 +175,17 @@ impl Daemon {
             let serves = client.serves.load(Ordering::Relaxed);
             serves.then_some((typed, client))
         });
-        let Some((_, client)) = shown.max_by_key(|(typed, _)| *typed) else {
-            return Ok(Reach::Unseen);
+        let last = shown.max_by_key(|(typed, _)| *typed);
+        let (_, client) = last.ok_or(Reach::Unseen)?;
+        Ok((session, client.clone()))
+    }
+
+    /// Tells the omni that shows this terminal that more of them are wanted
+    /// beside it.
+    fn want_panes(&self, terminal: Option<u64>, arrangement: Arrangement) -> Result<Reach, String> {
+        let (session, client) = match self.omni_at(terminal) {
+            Ok(there) => there,
+            Err(reach) => return Ok(reach),
         };
         let mut messages = client.messages.lock();
         let is_wish = |message: &&Message| matches!(message, Message::Pane { .. });
@@ -285,6 +293,10 @@ impl Daemon {
             Action::PaneOpen { arrangement } => {
                 let reach = self.want_panes(client.terminal, arrangement)?;
                 Ok(json!({ "reach": reach }))
+            }
+            Action::PaneReach => {
+                let reach = self.omni_at(client.terminal).err();
+                Ok(json!({ "reach": reach.unwrap_or(Reach::Told) }))
             }
             Action::PaneServe => {
                 client.serves.store(true, Ordering::Relaxed);

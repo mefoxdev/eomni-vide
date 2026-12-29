@@ -22,7 +22,8 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const APP: &str = "omni";
+/// As the daemon knows its sessions.
+pub const APP: &str = "omni";
 const HISTORY: u32 = 10_000;
 /// Titles can change many times in a second: the list is asked for less often.
 const LIST_AT_MOST: Duration = Duration::from_millis(100);

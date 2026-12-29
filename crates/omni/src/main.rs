@@ -21,6 +21,7 @@ use omni_tui::tty::{self, Tty};
 use omni_tui::{Position, Rect};
 use settings::Settings;
 use std::error::Error;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -31,7 +32,7 @@ const USAGE: &str = "usage: omni [options]
   -c, --compatibility  use only what any terminal knows
   --version
        omni term [options]
-  open terminals beside this one, inside omni; see omni term --help
+  open terminals beside this one, inside omni, or a window; see omni term --help
 
 omni asks the terminal what it can do. In another one than omniterm it turns
 to compatibility by itself. Sessions live on when omni is closed.";
@@ -40,9 +41,10 @@ to compatibility by itself. Sessions live on when omni is closed.";
 const FRAME: Duration = Duration::from_millis(16);
 
 fn main() -> ExitCode {
-    let mut args = std::env::args();
+    // a word may be the name of a file, and that is not always UTF-8
+    let mut args = std::env::args_os();
     let name = args.next().unwrap_or_default();
-    // the link in the shells of omni
+    // a link by this name, in the shells of omni or beside it
     if Path::new(&name)
         .file_name()
         .is_some_and(|n| n == term::NAME)
@@ -51,17 +53,18 @@ fn main() -> ExitCode {
     }
     let mut is_plain = false;
     while let Some(arg) = args.next() {
-        match arg.as_str() {
+        let arg = arg.to_string_lossy();
+        match arg.as_ref() {
             term::NAME => return term::main(args),
             // see `omni_daemon::client::join`
             "--daemon" => return omni_daemon::server::main(),
             "-c" | "--compatibility" => is_plain = true,
             "--version" => {
-                println!("omni {}", env!("CARGO_PKG_VERSION"));
+                tell(concat!("omni ", env!("CARGO_PKG_VERSION")));
                 return ExitCode::SUCCESS;
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
+                tell(USAGE);
                 return ExitCode::SUCCESS;
             }
             _ => {
@@ -77,6 +80,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Says it to whoever listens. That may be `head`, which leaves before the end:
+/// what is being done goes on.
+fn tell(text: &str) {
+    _ = writeln!(io::stdout(), "{text}");
 }
 
 fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {

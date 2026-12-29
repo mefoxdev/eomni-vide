@@ -1,21 +1,31 @@
-//! The command `term`: more terminals beside this one. It is the same in a
-//! shell inside omni and in the line of the menu.
+//! The command `term`. Inside omni it opens more terminals beside this one, the
+//! same as in the line of the menu. Elsewhere it opens a window of omniterm.
 //!
-//! In a shell it is a program of its own, a link to omni by this name. It only
-//! says to the daemon which terminals are wanted: from which one it was asked
-//! the daemon finds out itself. Nothing goes through codes of the terminal,
-//! and there is no way to name a program or a text to be typed.
+//! It is omni by another name, and it finds out where it was called: a person
+//! may have two of them in `PATH`, that of the shells of omni and the installed
+//! one, in any order, and either does the same.
+//!
+//! Inside omni it only says to the daemon which terminals are wanted: from
+//! which one it was asked the daemon finds out itself. Nothing goes through
+//! codes of the terminal, and there is no way to name a program or a text to be
+//! typed.
 
-use omni_daemon::client::{meet, wait};
+use crate::desk::APP;
+use crate::tell;
+use omni_daemon::client::{Link, meet, wait};
 use omni_daemon::place;
 use omni_proto::{Action, Arrangement, Reach};
+use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::sync::Arc;
 
 pub const NAME: &str = "term";
+const WINDOW: &str = "omniterm";
 
 const HELP: &str = "term — открыть терминал рядом, в этой же вкладке omni
 
@@ -29,8 +39,17 @@ const HELP: &str = "term — открыть терминал рядом, в эт
 Оболочка начинает в той же папке. Других программ term
 не запускает и ничего в новый терминал не вводит.
 
-Работает в терминалах, которые открыл omni, и в его меню:
-команда «Набрать команду».";
+То же есть в меню omni: команда «Набрать команду».
+
+Так term работает внутри omni. Снаружи он открывает окно
+omniterm. Внутри для окна есть команда omniterm.";
+
+/// What comes before the help of omniterm itself.
+const HELP_ELSEWHERE: &str = "term — открыть окно omniterm, то же, что команда omniterm
+
+Внутри omni term открывает терминал рядом, в той же вкладке,
+а term --vdouble и term --hdouble — сразу два.
+";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wanted {
@@ -60,19 +79,33 @@ pub fn short_help() -> &'static str {
      term --hdouble — два бок о бок."
 }
 
+/// Where the command was called.
+enum Here {
+    Inside(Arc<Link>),
+    /// The daemon is there, or not.
+    Outside {
+        alone: bool,
+    },
+}
+
 /// The program `term`.
-pub fn main(words: impl Iterator<Item = String>) -> ExitCode {
-    let words: Vec<String> = words.collect();
-    let said = match parse(words.iter().map(String::as_str)) {
-        Ok(Wanted::Help) => {
-            println!("{HELP}");
+pub fn main(words: impl Iterator<Item = OsString>) -> ExitCode {
+    let words: Vec<OsString> = words.collect();
+    let plain = || words.iter().map(|word| word.to_str().unwrap_or("?"));
+    let is_help = matches!(parse(plain()), Ok(Wanted::Help));
+    let said = match (here(), parse(plain())) {
+        (Ok(Here::Outside { alone }), _) => return open_window(&words, alone),
+        (_, _) if is_help => {
+            tell(HELP);
             return ExitCode::SUCCESS;
         }
-        Ok(Wanted::Panes(arrangement)) => ask(arrangement),
-        Err(e) => {
+        (Err(e), _) => Err(e),
+        (Ok(Here::Inside(_)), Err(e)) => {
             eprintln!("term: {e}. Подробности: term --help");
             return ExitCode::from(2);
         }
+        (Ok(Here::Inside(link)), Ok(Wanted::Panes(arrangement))) => wish(&link, arrangement),
+        (Ok(Here::Inside(_)), Ok(Wanted::Help)) => Ok(()),
     };
     match said {
         Ok(()) => ExitCode::SUCCESS,
@@ -83,31 +116,87 @@ pub fn main(words: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-fn ask(arrangement: Arrangement) -> Result<(), String> {
+fn here() -> Result<Here, String> {
     let link = match meet() {
         Ok(link) => link,
         Err(e) if e.kind() == ErrorKind::InvalidData => {
             return Err(format!("работает демон omnid другой версии ({e})"));
         }
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            return Err(elsewhere(true, |name| std::env::var_os(name).is_some()));
+            return Ok(Here::Outside { alone: true });
         }
         Err(e) => return Err(format!("нет связи с демоном omnid: {e}")),
     };
-    let answer = wait(link.ask(&Action::PaneOpen { arrangement }).recv());
-    let mut answer = match answer {
+    let outside = Ok(Here::Outside { alone: false });
+    match reach(&link, &Action::PaneReach) {
+        Ok(Reach::Told) => Ok(Here::Inside(link)),
+        Ok(Reach::Outside) => outside,
+        // the windows of omniterm have their sessions in the same daemon
+        Ok(Reach::Unseen) if !is_of_omni(&link)? => outside,
+        Ok(Reach::Unseen) => Err(UNSEEN.into()),
+        // the wish itself will tell what this daemon can do
+        Err(e) if is_old(&e) && is_of_omni(&link)? => Ok(Here::Inside(link)),
+        Err(e) if is_old(&e) => outside,
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether omni has opened the session of this shell.
+fn is_of_omni(link: &Link) -> Result<bool, String> {
+    let sessions = wait(link.sessions())?;
+    Ok(sessions.iter().any(|info| info.is_here && info.app == APP))
+}
+
+fn reach(link: &Link, action: &Action) -> Result<Reach, String> {
+    let mut answer = match wait(link.ask(action).recv()) {
         Ok(Ok(answer)) => answer,
-        Ok(Err(e)) if is_old(&e) => return Err(OLD_DAEMON.into()),
+        Ok(Err(e)) if is_old(&e) => return Err(e),
         Ok(Err(e)) => return Err(format!("демон отказал: {e}")),
         Err(_) => return Err("демон omnid завершился".into()),
     };
-    match serde_json::from_value(answer["reach"].take()) {
+    serde_json::from_value(answer["reach"].take())
+        .map_err(|e| format!("непонятный ответ демона: {e}"))
+}
+
+fn wish(link: &Link, arrangement: Arrangement) -> Result<(), String> {
+    match reach(link, &Action::PaneOpen { arrangement }) {
         Ok(Reach::Told) => Ok(()),
-        Ok(Reach::Unseen) => Err("сейчас эту сессию не показывает ни один omni".into()),
-        Ok(Reach::Outside) => Err(elsewhere(false, |name| std::env::var_os(name).is_some())),
-        Err(e) => Err(format!("непонятный ответ демона: {e}")),
+        // it has gone at this very moment
+        Ok(Reach::Unseen | Reach::Outside) => Err(UNSEEN.into()),
+        Err(e) if is_old(&e) => Err(OLD_DAEMON.into()),
+        Err(e) => Err(e),
     }
 }
+
+/// Becomes omniterm, which is installed beside omni. What it is told it
+/// understands by itself.
+fn open_window(words: &[OsString], alone: bool) -> ExitCode {
+    let first = words.first().and_then(|word| word.to_str());
+    if let Some(word @ ("--vdouble" | "--hdouble")) = first {
+        let why = elsewhere(alone, |name| std::env::var_os(name).is_some());
+        eprintln!(
+            "term: {word} ставит терминалы рядом внутри omni, а {why}. Окно omniterm открывает \
+             term без этого ключа"
+        );
+        return ExitCode::from(2);
+    }
+    if matches!(first, Some("-h" | "--help")) {
+        tell(HELP_ELSEWHERE);
+    }
+    let program = std::env::current_exe().map(|omni| omni.with_file_name(WINDOW));
+    let program = program.unwrap_or_else(|_| WINDOW.into());
+    let error = Command::new(&program).args(words).exec();
+    match error.kind() {
+        ErrorKind::NotFound => eprintln!(
+            "term: окно открывает omniterm, а рядом с omni его нет: {}",
+            program.display()
+        ),
+        _ => eprintln!("term: {} не запустился: {error}", program.display()),
+    }
+    ExitCode::FAILURE
+}
+
+const UNSEEN: &str = "эту оболочку открыл omni, но сейчас ни один omni её не показывает";
 
 pub const OLD_DAEMON: &str = "демон omnid остался от прошлой сборки и команды term не знает. \
      Он завершится сам, когда закроются все его сессии и окна";
@@ -117,21 +206,19 @@ pub fn is_old(error: &str) -> bool {
     error.contains("no such action")
 }
 
-/// Why nothing can be opened from this shell. What is said of the place is a
-/// guess by its variables, and nothing is decided by it.
-fn elsewhere(alone: bool, has: impl Fn(&str) -> bool) -> String {
-    let menu = "Терминал можно открыть из меню omni";
+/// Why this shell is not inside omni. It is a guess by its variables, and
+/// nothing is decided by it.
+fn elsewhere(alone: bool, has: impl Fn(&str) -> bool) -> &'static str {
     if has("SSH_CONNECTION") || has("SSH_TTY") {
-        format!(
-            "эта оболочка на сервере, а omni работает там, откуда вы подключились: отсюда его \
-             не достать. {menu}"
-        )
+        "эта оболочка на сервере: если omni работает там, откуда вы подключились, отсюда его не \
+         достать, но в нём есть меню"
     } else if has("TMUX") || has("STY") {
-        format!("эта оболочка внутри tmux или screen, и omni её своей не узнаёт. {menu}")
+        "эта оболочка внутри tmux или screen: если они запущены в omni, он её своей не узнаёт, но \
+         в нём есть меню"
     } else if alone {
-        "omni сейчас не запущен. Команда работает только внутри него".into()
+        "omni сейчас не запущен"
     } else {
-        format!("эту оболочку открыл не omni. {menu}")
+        "эту оболочку открыл не omni"
     }
 }
 
@@ -203,7 +290,10 @@ mod tests {
         for word in ["--vdouble", "--hdouble"] {
             assert!(HELP.contains(word) && short_help().contains(word));
         }
-        assert!(HELP.lines().all(|line| line.chars().count() < 60));
+        for line in HELP.lines().chain(HELP_ELSEWHERE.lines()) {
+            assert!(line.chars().count() <= 60, "{line}");
+        }
+        assert!(HELP.contains("Снаружи") && HELP_ELSEWHERE.contains("Внутри"));
     }
 
     #[test]

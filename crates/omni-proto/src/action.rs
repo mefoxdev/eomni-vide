@@ -53,6 +53,10 @@ pub enum Action {
     /// program or for text on purpose: it is always the shell of the person.
     #[serde(rename = "pane.open")]
     PaneOpen { arrangement: Arrangement },
+    /// Gives `reach`: how far such a wish would come from here. Nothing is
+    /// opened.
+    #[serde(rename = "pane.reach")]
+    PaneReach,
     /// The client can open panes: from now on it is told when one is wanted
     /// beside a terminal it shows.
     #[serde(rename = "pane.serve")]
@@ -171,7 +175,7 @@ impl Action {
             Action::SessionResize { .. } => Risk::Change,
             // what runs in it is lost
             Action::SessionClose { .. } => Risk::Danger,
-            Action::SessionWatch | Action::PaneServe => Risk::Look,
+            Action::SessionWatch | Action::PaneReach | Action::PaneServe => Risk::Look,
             Action::PaneOpen { .. } => Risk::Change,
             Action::LayoutSave { .. } | Action::LayoutTake { .. } => Risk::Change,
         }
