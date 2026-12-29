@@ -7,12 +7,21 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2.workspace = true
+minisign-verify.workspace = true
 omni-daemon.workspace = true
 omni-proto.workspace = true
 omni-term.workspace = true
 omni-tui.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+minisign.workspace = true
 
 [lints]
 workspace = true

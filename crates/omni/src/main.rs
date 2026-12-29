@@ -4,13 +4,15 @@
 
 mod desk;
 mod frame;
+mod install;
 mod page;
 mod panes;
 mod settings;
 mod term;
 mod view;
 
-use desk::{Around, Desk, Out, Signal};
+use desk::{Around, Desk, Out, Signal, Tools};
+use install::{FIND, Store};
 use omni_daemon::client;
 use omni_proto::Theme;
 use omni_term::style::Rgb;
@@ -28,14 +30,18 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use view::Places;
 
-const USAGE: &str = "usage: omni [options]
-  -c, --compatibility  use only what any terminal knows
-  --version
-       omni term [options]
-  open terminals beside this one, inside omni, or a window; see omni term --help
+const USAGE: &str = "omni — платформа администратора в терминале
 
-omni asks the terminal what it can do. In another one than omniterm it turns
-to compatibility by itself. Sessions live on when omni is closed.";
+  omni                открыть; сессии живут и после выхода
+  omni -c             простой вид, понятный любому терминалу
+  omni term           терминал рядом; подробности: omni term --help
+  omni install find   поставить агента Find
+  omni update find    обновить его
+  omni remove find    удалить его
+  omni --version
+
+В другом терминале, чем omniterm, простой вид включается сам.
+Полное имя ключа -c: --compatibility.";
 
 /// Pictures come no closer together than this.
 const FRAME: Duration = Duration::from_millis(16);
@@ -56,6 +62,7 @@ fn main() -> ExitCode {
         let arg = arg.to_string_lossy();
         match arg.as_ref() {
             term::NAME => return term::main(args),
+            verb if install::is_verb(verb) => return install::main(verb, args),
             // see `omni_daemon::client::join`
             "--daemon" => return omni_daemon::server::main(),
             "-c" | "--compatibility" => is_plain = true,
@@ -68,7 +75,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             _ => {
-                eprintln!("omni: unknown option {arg}\n{USAGE}");
+                eprintln!("omni: нет такого ключа или команды: {arg}\n\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
@@ -121,12 +128,17 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
         cell: (size.cell_width, size.cell_height),
     };
     let (settings, wrong) = Settings::load();
-    let tools = term::install();
-    let trouble = tools
+    let term = term::install();
+    let trouble = term
         .as_ref()
         .err()
         .map(|e| format!("Команды term в оболочках не будет: {e}. Меню работает."));
-    let mut desk = Desk::new(link, around, settings, tools.ok(), tell.clone())?;
+    let store = Store::of_person();
+    let tools = Tools {
+        term: term.ok(),
+        agent: Box::new(move || store.as_ref()?.installed(&FIND)),
+    };
+    let mut desk = Desk::new(link, around, settings, tools, tell.clone())?;
     let said = notice.into_iter().chain(wrong).chain(trouble);
     said.for_each(|text| desk.say(&text));
     let mut screen = Screen::new(size.columns, size.rows, features.clone());
@@ -142,7 +154,8 @@ fn run(is_plain: bool) -> Result<(), Box<dyn Error>> {
     let mut drawn: Option<Instant> = None;
     loop {
         // what is put off, and the time to look again
-        let mut next = desk.tick();
+        let (is_new, mut next) = desk.tick();
+        is_old |= is_new;
         let mut soon = |then: Option<Instant>| next = next.into_iter().chain(then).min();
         if is_old {
             let held = desk.is_held();

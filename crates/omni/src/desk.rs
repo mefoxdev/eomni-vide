@@ -3,6 +3,7 @@
 //! only shows this and passes on what a person does.
 
 use crate::frame::{self, Frame};
+use crate::install::{self, Version};
 use crate::page::{AGENT, News, Page, Saved, TerminalPage};
 use crate::panes::{Line, Panes, Side, Way};
 use crate::settings::Settings;
@@ -36,6 +37,8 @@ const ALT_SHIFT: Modifiers = Modifiers { shift: true, ..ALT };
 /// The width of the agent is written to the file once it has not changed for
 /// so long: a line that is dragged changes it many times.
 const UNTIL_SAVED: Duration = Duration::from_millis(500);
+/// Whether the agent is installed is looked up no more often.
+const LOOK_AT_MOST: Duration = Duration::from_secs(1);
 /// How far a key moves the line at the agent.
 const STEP: i32 = 2;
 /// More is not typed by a person.
@@ -46,8 +49,12 @@ pub struct Desk {
     around: Around,
     tell: Sender<Signal>,
     pub settings: Settings,
-    /// Where the command `term` is, for the shells.
-    tools: Option<PathBuf>,
+    tools: Tools,
+    /// The version of the agent that is installed. Without one omni does all
+    /// the rest, and has no place for the agent: ask [`Desk::has_agent`].
+    agent: Option<Version>,
+    /// When this was looked up.
+    looked: Instant,
     /// The first tab is pinned: it is the list of sessions, and nothing else
     /// is in it.
     pub strip: Strip<Panes<Page>>,
@@ -90,6 +97,14 @@ impl Around {
             cell_height: self.cell.1,
         }
     }
+}
+
+/// What there is on this machine besides omni itself.
+pub struct Tools {
+    /// Where the command `term` is, for the shells.
+    pub term: Option<PathBuf>,
+    /// Tells which version of the agent is installed now.
+    pub agent: Box<dyn Fn() -> Option<Version>>,
 }
 
 pub enum Over {
@@ -195,11 +210,13 @@ pub enum Command {
     /// The keys go to the agent, or back.
     Agent,
     ShowAgent,
+    /// Tells how to install it.
+    GetAgent,
     Quit,
 }
 
 impl Command {
-    pub const ALL: [Command; 19] = [
+    pub const ALL: [Command; 20] = [
         Command::Term(Arrangement::One),
         Command::Term(Arrangement::VDouble),
         Command::Term(Arrangement::HDouble),
@@ -217,6 +234,7 @@ impl Command {
         Command::List,
         Command::Copy,
         Command::ShowAgent,
+        Command::GetAgent,
         Command::Type,
         Command::Quit,
     ];
@@ -225,6 +243,7 @@ impl Command {
         let name = match self {
             Command::Agent => return format!("Перейти в {AGENT}"),
             Command::ShowAgent => return format!("Показать или скрыть {AGENT}"),
+            Command::GetAgent => return format!("Как установить {AGENT}"),
             Command::Open => "Новая сессия в своей вкладке",
             Command::Term(Arrangement::One) => "Терминал рядом",
             Command::Term(Arrangement::VDouble) => "Два терминала друг над другом",
@@ -267,6 +286,7 @@ impl Command {
             Command::Copy => 'c',
             Command::Agent => 'f',
             Command::ShowAgent => 'a',
+            Command::GetAgent => 'g',
             Command::Quit => 'q',
         }
     }
@@ -288,6 +308,7 @@ impl Command {
             Command::Next => "Ctrl+PageDown",
             Command::Previous => "Ctrl+PageUp",
             Command::Agent => "Alt+`",
+            Command::GetAgent => install::COMMAND,
             Command::NextPane => "Alt+стрелки",
             Command::Sizes => "Alt+Shift+стрелки",
             Command::Term(Arrangement::One) => "term",
@@ -340,10 +361,12 @@ impl Desk {
         link: Arc<Link>,
         around: Around,
         settings: Settings,
-        tools: Option<PathBuf>,
+        tools: Tools,
         tell: Sender<Signal>,
     ) -> Result<Desk, String> {
         let mut desk = Desk {
+            agent: (tools.agent)(),
+            looked: Instant::now(),
             link,
             around,
             tell,
@@ -410,7 +433,7 @@ impl Desk {
             // one that shows nothing of its own has nothing to say
             if let Some((tab, _)) = has_it {
                 shown = tab;
-                self.in_agent = (is_agent || layout.in_agent) && self.settings.agent;
+                self.in_agent = (is_agent || layout.in_agent) && self.has_agent();
             }
         }
         self.switch(|desk| desk.strip.show(shown));
@@ -527,21 +550,53 @@ impl Desk {
         self.list_is_old = true;
     }
 
-    /// Does what was put off. Gives the time of the next such thing.
-    pub fn tick(&mut self) -> Option<Instant> {
+    /// Does what was put off. Gives whether there is something new to be seen,
+    /// and the time of the next such thing.
+    pub fn tick(&mut self) -> (bool, Option<Instant>) {
         let now = Instant::now();
-        if self.save_width.is_some_and(|then| then <= now) {
+        let is_time = |then: &Instant| *then <= now;
+        if self.save_width.is_some_and(|then| is_time(&then)) {
             self.save_width();
         }
-        let then = self.list_is_old.then(|| self.listed + LIST_AT_MOST);
-        let then = then.filter(|then| {
-            let is_time = *then <= now;
-            if is_time {
-                self.list();
+        let listing = self.list_is_old.then(|| self.listed + LIST_AT_MOST);
+        let is_listed = listing.is_some_and(|then| is_time(&then));
+        if is_listed {
+            self.list();
+        }
+        // omni wakes when something happens. If that was `omni install` in one
+        // of its terminals, this comes soon after it
+        let look = self.looked + LOOK_AT_MOST;
+        let is_another = is_time(&look) && self.look_for_agent();
+        let next = [listing, Some(look), self.save_width];
+        let next = next.into_iter().flatten().filter(|then| !is_time(then));
+        (is_listed || is_another, next.min())
+    }
+
+    /// The agent may come and go while omni runs. False: all is as it was.
+    fn look_for_agent(&mut self) -> bool {
+        self.looked = Instant::now();
+        let now = (self.tools.agent)();
+        if now == self.agent {
+            return false;
+        }
+        self.switch(|desk| {
+            if desk.agent.is_some() != now.is_some() {
+                // who types in a terminal goes on there, and who was with the
+                // agent has only the terminals left
+                desk.give_keys(false);
             }
-            !is_time
+            desk.agent = now;
         });
-        then.into_iter().chain(self.save_width).min()
+        true
+    }
+
+    /// The agent is installed, and the person wants to see it.
+    fn has_agent(&self) -> bool {
+        self.agent.is_some() && self.settings.agent
+    }
+
+    pub fn agent_version(&self) -> Option<Version> {
+        self.agent
     }
 
     fn save_width(&mut self) {
@@ -678,7 +733,7 @@ impl Desk {
             true => !self.is_open,
             false => self.in_agent,
         };
-        is_there && self.settings.agent
+        is_there && self.has_agent()
     }
 
     /// The keys go to the agent or to the tab, and in a narrow window the place
@@ -690,7 +745,7 @@ impl Desk {
     /// In a window with no room for both: how the other of the two is called
     /// up. Nobody should think that the terminals have gone.
     pub fn swap_hint(&self) -> Option<String> {
-        let is_one = self.settings.agent && frame::is_narrow(self.around.window);
+        let is_one = self.has_agent() && frame::is_narrow(self.around.window);
         let other = if self.is_in_agent() {
             "вкладки"
         } else {
@@ -713,7 +768,7 @@ impl Desk {
 
     pub fn frame(&self) -> Frame {
         let width = self.settings.agent_width;
-        let agent = self.settings.agent.then_some(width);
+        let agent = self.has_agent().then_some(width);
         Frame::new(self.around.window, agent, self.is_open)
     }
 
@@ -832,7 +887,7 @@ impl Desk {
     /// The keys go to the agent, if it is shown at all, or back to the pane
     /// that had them.
     fn go_to_agent(&mut self, there: bool) {
-        self.switch(|desk| desk.give_keys(there && desk.settings.agent));
+        self.switch(|desk| desk.give_keys(there && desk.has_agent()));
     }
 
     /// The tab goes with its last pane.
@@ -881,7 +936,9 @@ impl Desk {
         let has_more = self.tab().is_some_and(|tab| tab.len() > 1);
         let is_beside = self.frame().line.is_some();
         match command {
-            Command::Agent => self.settings.agent,
+            Command::Agent => self.has_agent(),
+            Command::ShowAgent => self.agent.is_some(),
+            Command::GetAgent => self.agent.is_none(),
             Command::Close | Command::MoveLeft | Command::MoveRight => !is_pinned,
             // else it is the same as to close the tab
             Command::ClosePane => is_terminal && has_more,
@@ -948,6 +1005,11 @@ impl Desk {
             }
             Command::Agent => self.go_to_agent(!self.is_in_agent()),
             Command::ShowAgent => self.show_or_hide_agent(),
+            Command::GetAgent => self.say(&format!(
+                "{AGENT} не установлен, всё остальное работает и без него. Команда установки, её \
+                 набирают в терминале: {}",
+                install::COMMAND
+            )),
             Command::Quit => self.out.push(Out::Quit),
         }
     }
@@ -967,8 +1029,8 @@ impl Desk {
     fn start(&mut self, area: Rect, directory: Option<String>) -> Option<Page> {
         let (size, theme) = (self.around.size(area), self.around.theme.clone());
         let mut open = client::request(APP, size, HISTORY, theme, None);
-        if let (Some(tools), Some(variables)) = (&self.tools, &mut open.environment) {
-            term::put_in_path(variables, tools);
+        if let (Some(term), Some(variables)) = (&self.tools.term, &mut open.environment) {
+            term::put_in_path(variables, term);
         }
         #[cfg(test)]
         tests::take_a_plain_shell(&mut open);
@@ -1171,6 +1233,7 @@ impl Desk {
                 Ok(Wanted::Help) => self.say(term::short_help()),
                 Err(e) => self.say(&format!("term: {e}.")),
             },
+            Some(APP) => self.say("Команды omni набирают в терминале, а не здесь."),
             Some(other) => self.say(&format!(
                 "Нет такой команды: {other}. {}",
                 term::short_help()
@@ -1494,7 +1557,9 @@ mod tests {
     use omni_daemon::server::Daemon;
     use omni_tui::Buffer;
     use omni_tui::input::{Decoder, Event};
+    use std::cell::Cell;
     use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 
     /// The rule: what omni can do does not depend on the terminal. Everything
@@ -1514,7 +1579,7 @@ mod tests {
         assert_eq!((old("\x1b[A").key, old("\x1b[B").key), (Key::Up, Key::Down));
         assert_eq!((old("\r").key, old("\x1b").key), (Key::Enter, Key::Escape));
         // the keys of the letters in a Russian layout
-        let russian = "aф cс eу fа hр iш jо kл lд nт oщ pз qй rк sы tе vм wц xч";
+        let russian = "aф cс eу fа gп hр iш jо kл lд nт oщ pз qй rк sы tе vм wц xч";
         let mut letters = vec![];
         for command in Command::ALL {
             let letter = command.letter();
@@ -1580,6 +1645,16 @@ mod tests {
     };
 
     fn enter_with(daemon: &Arc<Daemon>, settings: Settings) -> Room {
+        let agent = Rc::new(Cell::new(Some(Version([0, 1, 0]))));
+        enter_where(daemon, settings, agent)
+    }
+
+    /// `agent`: what is installed, which may change.
+    fn enter_where(
+        daemon: &Arc<Daemon>,
+        settings: Settings,
+        agent: Rc<Cell<Option<Version>>>,
+    ) -> Room {
         let (here, there) = UnixStream::pair().unwrap();
         daemon.serve(there);
         let theme = Theme {
@@ -1595,7 +1670,11 @@ mod tests {
         };
         let (tell, signals) = channel();
         let link = Link::new(here).unwrap();
-        let desk = Desk::new(link, around, settings, None, tell).unwrap();
+        let tools = Tools {
+            term: None,
+            agent: Box::new(move || agent.get()),
+        };
+        let desk = Desk::new(link, around, settings, tools, tell).unwrap();
         Room {
             daemon: daemon.clone(),
             desk,
@@ -1982,6 +2061,79 @@ mod tests {
         });
     }
 
+    /// It is no error, and nothing else is worse for it.
+    #[test]
+    fn without_the_agent_the_tabs_have_all_the_place() {
+        within_a_minute(|| {
+            let narrow = Rect {
+                width: 100,
+                ..WINDOW
+            };
+            let agent = Rc::new(Cell::new(None));
+            let daemon = Daemon::new(|| {});
+            let mut room = enter_where(&daemon, Settings::default(), agent.clone());
+            // it is looked up a second later, whoever has woken omni
+            let look = |room: &mut Room| {
+                let (_, next) = room.desk.tick();
+                assert!(next.is_some());
+                room.desk.looked -= LOOK_AT_MOST;
+                room.desk.tick().0
+            };
+            assert_eq!((room.look().as_str(), &room.desk.notice), ("[l*]", &None));
+            room.menu('n');
+            for window in [narrow, WINDOW] {
+                room.desk.resize(window, (0, 0));
+                assert_eq!(
+                    (room.look().as_str(), room.desk.swap_hint()),
+                    ("l [1*]", None)
+                );
+                assert_eq!(room.desk.areas()[0].width, window.width);
+            }
+            // the menu tells how to get it, and has nothing else of it
+            let commands = room.desk.commands();
+            for command in [Command::Agent, Command::ShowAgent] {
+                assert!(!commands.contains(&command));
+            }
+            room.menu('g');
+            assert!(room.desk.notice.take().unwrap().contains(install::COMMAND));
+            for letter in ['f', 'a'] {
+                room.menu(letter);
+                room.press(Key::Escape);
+            }
+            assert!(room.desk.settings.agent && !look(&mut room));
+
+            // it is installed while a person types in a terminal
+            agent.set(Some(Version([0, 1, 0])));
+            assert!(look(&mut room) && !look(&mut room));
+            assert_eq!(room.look(), "f l [1*]");
+            assert!(!room.desk.can(Command::GetAgent));
+            // an update changes nothing for who is with it
+            room.menu('f');
+            agent.set(Some(Version([0, 2, 0])));
+            assert!(look(&mut room));
+            assert_eq!(room.look(), "f* l [1]");
+            // and it is removed
+            agent.set(None);
+            assert!(look(&mut room));
+            assert_eq!(room.look(), "l [1*]");
+
+            // where there is no room for both the terminal is not covered
+            room.desk.resize(narrow, (0, 0));
+            agent.set(Some(Version([0, 2, 0])));
+            look(&mut room);
+            assert_eq!(room.look(), "l [1*]");
+            assert!(room.desk.swap_hint().unwrap().contains(AGENT));
+            // the next omni finds the place of the agent, but not the agent
+            room.menu('f');
+            room.desk.resize(WINDOW, (0, 0));
+            assert_eq!(room.look(), "f* l [1]");
+            agent.set(None);
+            drop(room);
+            let room = enter_where(&daemon, Settings::default(), agent);
+            assert!(!room.look().contains('f'), "{}", room.look());
+        });
+    }
+
     #[test]
     fn terminals_of_the_old_tabs_of_the_agent_and_of_the_list_are_not_lost() {
         within_a_minute(|| {
@@ -2039,7 +2191,8 @@ mod tests {
             let mut room = enter_with(&Daemon::new(|| {}), read());
             room.press_with(ALT_SHIFT, Key::Right);
             // not at once: a line that is dragged would write a hundred times
-            assert!(!path.exists() && room.desk.tick().is_some());
+            room.desk.tick();
+            assert!(!path.exists() && room.desk.save_width.is_some());
             room.wait("the file", |_| path.exists());
             assert_eq!(room.desk.settings, read());
             room.press_with(ALT_SHIFT, Key::Right);
@@ -2156,6 +2309,7 @@ mod tests {
                 ("term vi\r", "не запускает"),
                 ("term --help\r", "--hdouble"),
                 ("vi /etc/hosts\r", "Нет такой команды: vi"),
+                ("omni install find\r", "в терминале"),
             ] {
                 room.menu('i');
                 typed(&mut room, line);

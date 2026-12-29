@@ -193,9 +193,14 @@ fn draw_agent(desk: &Desk, buffer: &mut Buffer, area: Rect) {
         Some(_) => format!("Вкладки с терминалами открывает {hint}, обратно тоже {hint}."),
         None => format!("Перейти сюда и обратно: {hint}."),
     };
+    let version = desk.agent_version();
+    let version = version.map_or(String::new(), |version| format!("{version} "));
     let texts = [
         (AGENT.into(), TITLE),
-        ("Здесь будет агент. Его пока нет.".into(), PLAIN),
+        (
+            format!("{AGENT} {version}установлен, но этот omni ещё не умеет его запускать."),
+            PLAIN,
+        ),
         (way, QUIET),
         (
             format!("Терминалы рядом: {menu}, затем T — один или V — два."),
