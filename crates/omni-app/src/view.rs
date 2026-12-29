@@ -3,11 +3,13 @@
 use crate::frames::FrameLog;
 use crate::keyboard::{Heard, Keyboard};
 use crate::paint::{Frame, Metrics, Painter, Picture, View, grounds, hsla};
+use crate::tabs::Wish;
 use gpui::{
     Bounds, ClipboardItem, Context, DispatchPhase, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Hsla, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, ScrollDelta,
-    ScrollEvent, UTF16Selection, Window, canvas, div, prelude::*,
+    EventEmitter, FocusHandle, Hitbox, HitboxBehavior, Hsla, KeyDownEvent, KeyUpEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NavigationDirection, Pixels, Point, ScrollDelta, ScrollEvent, UTF16Selection, Window, canvas,
+    div, prelude::*,
 };
 use omni_daemon::client::Session;
 use omni_term::input;
@@ -27,6 +29,8 @@ pub enum TerminalEvent {
     Bell,
     /// The program has left.
     Ended,
+    /// A shortcut that is not for the terminal.
+    Wish(Wish),
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -146,6 +150,20 @@ impl TerminalView {
 
     pub fn focus(&self, window: &mut Window, cx: &mut gpui::App) {
         self.focus.focus(window, cx);
+    }
+
+    pub fn title(&self) -> String {
+        self.session.terminal.lock().title().to_owned()
+    }
+
+    /// The number of the session.
+    pub fn session(&self) -> Option<u64> {
+        self.session.number()
+    }
+
+    /// Ends the program.
+    pub fn end(&self) {
+        self.session.close();
     }
 
     fn event(&mut self, event: Event, cx: &mut Context<Self>) {
@@ -282,6 +300,8 @@ impl TerminalView {
             self.paste_from(cx.read_from_clipboard(), cx);
         } else if key.is(Modifiers::SHIFT, Key::Insert) {
             self.paste_from(cx.read_from_primary(), cx);
+        } else if let Some(wish) = Wish::of(key) {
+            cx.emit(TerminalEvent::Wish(wish));
         } else {
             return false;
         }
@@ -527,11 +547,12 @@ fn strength(after: Duration) -> f32 {
 
 /// Elements hear only of a mouse that is over them, and what was begun with a
 /// button down must be ended wherever the mouse is.
-fn listen(view: &Entity<TerminalView>, bounds: Bounds<Pixels>, window: &mut Window) {
+fn listen(view: &Entity<TerminalView>, hitbox: Hitbox, window: &mut Window) {
     let (moved, released) = (view.clone(), view.clone());
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
         if phase == DispatchPhase::Bubble {
-            let inside = bounds.contains(&event.position);
+            // a tab that is dragged over is none of the program's business
+            let inside = hitbox.is_hovered(window) && !cx.has_active_drag();
             moved.update(cx, |view, cx| view.mouse_move(event, inside, cx));
         }
     });
@@ -572,15 +593,16 @@ impl Render for TerminalView {
                 canvas(
                     move |bounds, window, cx| {
                         measured.update(cx, |view, cx| view.prepare(bounds, window, cx));
+                        window.insert_hitbox(bounds, HitboxBehavior::Normal)
                     },
-                    move |bounds, (), window, cx| {
+                    move |bounds, hitbox, window, cx| {
                         let view = drawn.read(cx);
                         let (focus, frame) = (view.focus.clone(), view.frame.clone());
                         let (painter, pictures) = (view.painter.clone(), view.pictures.clone());
                         let handler = ElementInputHandler::new(bounds, drawn.clone());
                         window.handle_input(&focus, handler, cx);
                         painter.borrow().paint(&frame, &pictures, bounds, window);
-                        listen(&drawn, bounds, window);
+                        listen(&drawn, hitbox, window);
                         drawn.update(cx, |view, _| {
                             if let Some(frames) = &mut view.frames {
                                 frames.add(started);

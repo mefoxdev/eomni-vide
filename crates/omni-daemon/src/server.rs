@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 /// The whole life of the daemon, away from the terminal and the directory it
 /// was started in.
@@ -182,6 +183,8 @@ struct Stream {
     credit: AtomicI64,
 }
 
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
 impl Client {
     fn speak(daemon: &Arc<Daemon>, stream: UnixStream, who: Opener) -> io::Result<()> {
         let mut from = BufReader::new(stream.try_clone()?);
@@ -213,13 +216,16 @@ impl Client {
         });
         let result = client.read(daemon, &mut from);
 
-        client.gone.store(true, Ordering::Relaxed);
-        client.wake.raise();
-        _ = stream.shutdown(Shutdown::Both);
         for (_, stream) in std::mem::take(&mut *client.streams.lock()) {
             stream.session.detach(&stream.outbox);
         }
+        // it may have said all it had to say and still wait for the answers,
+        // but it is not waited for if it does not take them
+        _ = stream.set_write_timeout(Some(LAST_WORDS));
+        client.gone.store(true, Ordering::Relaxed);
+        client.wake.raise();
         _ = writes.join();
+        _ = stream.shutdown(Shutdown::Both);
         result
     }
 
@@ -270,9 +276,7 @@ impl Client {
     fn write(&self, to: &mut impl Write) -> io::Result<()> {
         loop {
             self.wake.wait();
-            if self.gone.load(Ordering::Relaxed) {
-                return Ok(());
-            }
+            let gone = self.gone.load(Ordering::Relaxed);
             loop {
                 let mut idle = true;
                 while let Some(message) = self.next_message() {
@@ -291,6 +295,9 @@ impl Client {
                 if idle {
                     break;
                 }
+            }
+            if gone {
+                return Ok(());
             }
         }
     }

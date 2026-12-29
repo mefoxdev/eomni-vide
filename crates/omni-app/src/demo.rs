@@ -5,6 +5,7 @@ use crate::paint::Picture;
 use crate::view::TerminalView;
 use gpui::{Bounds, Context, RenderImage, Window, point, size};
 use image::{Frame, RgbaImage};
+use omni_proto::Opener;
 use omni_term::terminal::Terminal;
 use std::sync::Arc;
 use std::time::Instant;
@@ -71,6 +72,17 @@ fn next(
         });
     });
 }
+
+/// Who has opened a tab and what the program in it calls itself.
+pub const TITLES: [(Opener, &str); 4] = [
+    (Opener::Person, "fox@web-1: /var/log/nginx"),
+    (Opener::Agent, "journalctl -u nginx"),
+    (Opener::Person, ""),
+    (
+        Opener::Person,
+        "a title that is much longer than a tab and has to end somewhere",
+    ),
+];
 
 pub const LAYERS_TEXT: &str = "\x1b[2J\x1b[H\
     \r\n  A picture under coloured cells, one under the text, one over it.\r\n\r\n\

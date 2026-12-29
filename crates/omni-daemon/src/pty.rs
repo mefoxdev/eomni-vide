@@ -263,6 +263,17 @@ mod tests {
         String::from_utf8(out).unwrap()
     }
 
+    /// A line may come in parts.
+    fn until_ready(reader: &mut impl Read) {
+        let mut line = vec![];
+        while !line.ends_with(b"\r\n") {
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            line.extend(byte);
+        }
+        assert_eq!(line, b"ready\r\n");
+    }
+
     #[test]
     fn a_program_sees_a_terminal_of_the_right_size() {
         let pty = shell("stty size; tty; echo $TERM; exit 3");
@@ -286,9 +297,7 @@ mod tests {
     fn control_c_reaches_the_program() {
         let pty = shell("trap 'echo caught; exit 0' INT; echo ready; while :; do sleep 0.05; done");
         let mut reader = pty.reader().unwrap();
-        let mut buffer = [0; 64];
-        let n = reader.read(&mut buffer).unwrap();
-        assert_eq!(&buffer[..n], b"ready\r\n");
+        until_ready(&mut reader);
         pty.writer().unwrap().write_all(b"\x03").unwrap();
         assert!(all(&pty).contains("caught"));
         assert!(lock(&pty.child).wait().unwrap().success());
@@ -299,7 +308,7 @@ mod tests {
         let pty = shell("echo ready; exec sleep 100");
         let mut reader = pty.reader().unwrap();
         let mut buffer = [0; 64];
-        assert_eq!(reader.read(&mut buffer).unwrap(), b"ready\r\n".len());
+        until_ready(&mut reader);
         drop(pty);
         assert_eq!(reader.read(&mut buffer).unwrap(), 0);
     }
@@ -309,7 +318,7 @@ mod tests {
         let pty = shell("trap '' HUP; echo ready; while :; do sleep 0.05; done");
         let mut reader = pty.reader().unwrap();
         let mut buffer = [0; 64];
-        assert_eq!(reader.read(&mut buffer).unwrap(), b"ready\r\n".len());
+        until_ready(&mut reader);
         pty.hang_up();
         assert_eq!(reader.read(&mut buffer).unwrap(), 0);
     }

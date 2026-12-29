@@ -5,15 +5,20 @@ mod demo;
 mod frames;
 mod keyboard;
 mod paint;
+mod strip;
 mod tabs;
 mod theme;
 mod view;
 
 use frames::FrameLog;
-use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Context, TitlebarOptions, Window, WindowBounds, WindowOptions, prelude::*, px,
+    size,
+};
 use keyboard::Keyboard;
 use omni_daemon::client::Session;
-use omni_proto::Size;
+use omni_proto::{Opener, Size};
+use omni_term::terminal::Terminal;
 use paint::Painter;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -26,12 +31,18 @@ const USAGE: &str = "usage: omni [options] [-e program arguments...]
   --history LINES   how many lines to keep
   --frames FILE     write down when each frame was drawn
   --demo scroll     scroll a long text for 10 seconds and leave
-  --demo layers     show pictures under and over the text";
+  --demo layers     show pictures under and over the text
+  --demo tabs       show what tabs can look like
+  --agent-tab       show the place of the agent, who is not there yet
+
+Sessions live on when the window is closed: the next window without -e shows
+those that nobody looks at.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Demo {
     Scroll,
     Layers,
+    Tabs,
 }
 
 struct Options {
@@ -40,6 +51,7 @@ struct Options {
     history: u32,
     frames: Option<PathBuf>,
     demo: Option<Demo>,
+    agent_tab: bool,
     program: Vec<String>,
 }
 
@@ -66,12 +78,17 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         history: 10_000,
         frames: None,
         demo: None,
+        agent_tab: false,
         program: vec![],
     };
     while let Some(arg) = args.next() {
         if arg == "-e" {
             options.program = args.collect();
             break;
+        }
+        if arg == "--agent-tab" {
+            options.agent_tab = true;
+            continue;
         }
         if arg == "--help" {
             println!("{USAGE}");
@@ -94,6 +111,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 options.demo = Some(match value.as_str() {
                     "scroll" => Demo::Scroll,
                     "layers" => Demo::Layers,
+                    "tabs" => Demo::Tabs,
                     _ => return Err(wrong()),
                 });
             }
@@ -123,17 +141,11 @@ fn open(options: Options, cx: &mut App) {
     let opened = cx.open_window(window, move |window, cx| {
         cx.set_global(Keyboard::new(window));
         let frames = frames.map(FrameLog::new);
-        let tabs = cx.new(|_| Tabs::new(painter, options.history, program, frames));
+        let agent = options.agent_tab || demo == Some(Demo::Tabs);
+        let history = options.history;
+        let tabs = cx.new(|cx| Tabs::new(painter, history, program, agent, frames, window, cx));
         if let Some(demo) = demo {
-            let session = still(demo, options.history);
-            tabs.update(cx, |tabs, cx| tabs.add(session, window, cx));
-            let view = tabs.read(cx).active().cloned();
-            view.inspect(|view| {
-                view.update(cx, |view, cx| match demo {
-                    Demo::Layers => view.pictures = demo::pictures(),
-                    Demo::Scroll => demo::scroll(view, Instant::now(), window, cx),
-                });
-            });
+            tabs.update(cx, |tabs, cx| show(demo, tabs, history, window, cx));
         }
         let ending = tabs.downgrade();
         cx.on_app_quit(move |cx| {
@@ -152,8 +164,8 @@ fn open(options: Options, cx: &mut App) {
     .detach();
 }
 
-/// A terminal without a program.
-fn still(demo: Demo, history: u32) -> Session {
+/// Terminals without a program.
+fn show(demo: Demo, tabs: &mut Tabs, history: u32, window: &mut Window, cx: &mut Context<Tabs>) {
     // the window tells the true size with its first frame
     let size = Size {
         columns: 80,
@@ -161,8 +173,31 @@ fn still(demo: Demo, history: u32) -> Session {
         cell_width: 8,
         cell_height: 16,
     };
-    Session::still(size, history, &theme::theme(), |terminal| match demo {
-        Demo::Scroll => demo::fill(terminal),
-        Demo::Layers => terminal.feed(demo::LAYERS_TEXT.as_bytes()),
-    })
+    let mut add =
+        |by, fill: &dyn Fn(&mut Terminal), window: &mut Window, cx: &mut Context<Tabs>| {
+            let session = Session::still(size, history, &theme::theme(), fill);
+            tabs.add(session, by, "zsh".into(), window, cx);
+            tabs.active().cloned()
+        };
+    match demo {
+        Demo::Scroll => {
+            if let Some(view) = add(Opener::Person, &demo::fill, window, cx) {
+                view.update(cx, |view, cx| {
+                    demo::scroll(view, Instant::now(), window, cx)
+                });
+            }
+        }
+        Demo::Layers => {
+            let text = |t: &mut Terminal| t.feed(demo::LAYERS_TEXT.as_bytes());
+            if let Some(view) = add(Opener::Person, &text, window, cx) {
+                view.update(cx, |view, _| view.pictures = demo::pictures());
+            }
+        }
+        Demo::Tabs => {
+            for (by, title) in demo::TITLES {
+                let text = format!("\x1b]0;{title}\x07This is \u{ab}{title}\u{bb}.\r\n");
+                add(by, &|t: &mut Terminal| t.feed(text.as_bytes()), window, cx);
+            }
+        }
+    }
 }

@@ -140,7 +140,17 @@ pub(crate) mod tests {
         // killed: the socket stays, the lock does not
         drop(first);
         assert!(socket(&scratch.0).exists());
-        let second = Place::take(&scratch.0).unwrap().unwrap();
+        // a program another test starts at this moment holds the lock too,
+        // until it has become itself
+        let second = std::iter::repeat_with(|| Place::take(&scratch.0).unwrap())
+            .inspect(|place| {
+                if place.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+            .take(400)
+            .find_map(|place| place)
+            .unwrap();
         connect(&scratch.0).unwrap();
         second.leave();
         assert!(connect(&scratch.0).is_err());

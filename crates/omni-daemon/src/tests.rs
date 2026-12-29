@@ -257,6 +257,22 @@ fn a_wrong_word_does_not_end_the_connection_and_a_wrong_version_does() {
             .collect();
         answers
     };
+    // it asks, says that this was all, and waits
+    let (mut to, there) = UnixStream::pair().unwrap();
+    daemon.serve(there);
+    send(&mut to, &Message::Hello { version: VERSION }).unwrap();
+    send(&mut to, &Message::request(7, &Action::SessionList).unwrap()).unwrap();
+    to.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(matches!(
+        receive(&mut to).unwrap(),
+        Some(Message::Hello { .. })
+    ));
+    assert!(matches!(
+        receive(&mut to).unwrap(),
+        Some(Message::Done { id: 7, .. })
+    ));
+    assert_eq!(receive(&mut to).unwrap(), None);
+
     let answers = talk(VERSION);
     assert!(
         matches!(&answers[0], Message::Failed { id: 1, error } if error.contains("no such action"))
