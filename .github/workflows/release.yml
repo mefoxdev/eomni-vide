@@ -1,0 +1,116 @@
+# A tag v0.1.0 makes the release 0.1.0, if that is the version in Cargo.toml.
+# All that is done to the code is in dist.sh, and can be done by hand.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+# Each job gets only what it needs.
+permissions: {}
+
+defaults:
+  run:
+    shell: sh
+
+jobs:
+  # Static, so the system it is built on does not matter.
+  omni:
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Packages
+        run: |
+          apt-get -qq update
+          apt-get -qq -y install --no-install-recommends \
+            binutils ca-certificates curl gcc git libc6-dev musl-tools shellcheck
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scripts
+        run: |
+          ./dist.sh tag "$GITHUB_REF_NAME"
+          shellcheck install.sh dist.sh
+      - name: Rust
+        run: ./dist.sh rust
+      - name: Tests
+        run: |
+          PATH=$HOME/.cargo/bin:$PATH
+          cargo test --locked --workspace --exclude omniterm --target x86_64-unknown-linux-musl
+      - name: Build
+        run: ./dist.sh omni
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omni
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  # A window needs the libraries of the system. AlmaLinux 8 has glibc 2.28, so
+  # it runs wherever that is not older.
+  omniterm:
+    runs-on: ubuntu-24.04
+    container: almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Packages
+        run: |
+          dnf -q -y --enablerepo=powertools install \
+            fontconfig-devel gcc gcc-c++ git libxkbcommon-devel pkgconf-pkg-config wayland-devel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version
+        run: ./dist.sh tag "$GITHUB_REF_NAME"
+      - name: Rust
+        run: ./dist.sh rust
+      - name: Build
+        run: ./dist.sh omniterm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: omniterm
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
+  # Only this one may write, and it builds nothing.
+  publish:
+    needs: [omni, omniterm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: ./dist.sh sums
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Omni ${GITHUB_REF_NAME#v}" \
+            --notes "Установка: https://github.com/$GITHUB_REPOSITORY#установка" \
+            dist/*.tar.gz dist/SHA256SUMS
+
+  # As a person would do it.
+  install:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/install.sh" |
+            sh -s -- --version "$GITHUB_REF_NAME"
+          "$HOME/.local/bin/omni" --version
