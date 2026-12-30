@@ -15,6 +15,8 @@ set -eu
 unset CDPATH
 
 home=https://github.com/mefoxdev/eomni-vide
+# in PREFIX, as all names of what is installed
+menu=share/applications/omniterm.desktop
 
 usage() {
     cat <<'END'
@@ -55,12 +57,12 @@ mark() (
     fi
 )
 
-# Whether bin/$1 is what was installed here.
+# Whether PREFIX/$1 is what was installed here.
 is_ours() (
-    is_there "$bin/$1" && [ -f "$list" ] || exit 1
-    now=$(mark "$bin/$1")
+    is_there "$prefix/$1" && [ -f "$list" ] || exit 1
+    now=$(mark "$prefix/$1")
     while read -r was name; do
-        [ "$name" = "bin/$1" ] && [ "$was" = "$now" ] && exit 0
+        [ "$name" = "$1" ] && [ "$was" = "$now" ] && exit 0
     done <"$list"
     exit 1
 )
@@ -220,13 +222,29 @@ clean() {
 
 # Takes away what was installed here and is not wanted any more.
 drop() {
-    ! is_ours "$1" || rm -f "${bin:?}/${1:?}"
+    ! is_ours "$1" || rm -f "${prefix:?}/${1:?}"
+}
+
+# Menus of programs know nothing of commands: they show such files.
+entry() {
+    cat <<END
+[Desktop Entry]
+Type=Application
+Name=omniterm
+GenericName=Терминал
+Comment=Терминал, сессии которого переживают закрытие окна
+Keywords=omni;term;terminal;терминал;
+Exec="$bin/omniterm"
+Icon=utilities-terminal
+Categories=System;TerminalEmulator;
+StartupWMClass=omniterm
+END
 }
 
 put() {
     # nothing is done at all before all of it can be
     for name in $programs; do
-        if is_there "$bin/$name" && ! is_ours "$name" &&
+        if is_there "$bin/$name" && ! is_ours "bin/$name" &&
             [ "$(mark "$bin/$name")" != "$(mark "$from/$name")" ]; then
             fail "$bin/$name уже есть, и поставлен он не отсюда. Ничего не изменено"
         fi
@@ -249,25 +267,40 @@ put() {
         mv -f "$new" "$bin/$name"
     done
 
-    all=$programs taken=
+    all=$programs taken= in_menu=
     if [ -n "$only" ]; then
-        drop omniterm
-        drop term
+        drop bin/omniterm
+        drop bin/term
+        drop "$menu"
     else
         taken=$(other term)
-        if is_there "$bin/term" && ! is_ours term && [ "$(mark "$bin/term")" != "->omni" ]; then
+        if is_there "$bin/term" && ! is_ours bin/term && [ "$(mark "$bin/term")" != "->omni" ]; then
             taken=$bin/term
         elif [ -n "$taken" ]; then
             # it was free when this was installed the last time
-            drop term
+            drop bin/term
         elif ! is_there "$bin/term"; then
             ln -s omni "$bin/term"
         fi
         [ -n "$taken" ] || all="$programs term"
+
+        # one that somebody has changed is left as it is
+        ! is_there "$prefix/$menu" || is_ours "$menu" || in_menu=other
+        # these would have to be written in another way there
+        case $bin in *[\"\`\$\\%]*) in_menu=other ;; esac
+        if [ -z "$in_menu" ]; then
+            make "$prefix/${menu%/*}"
+            entry >"$new"
+            mv -f "$new" "$prefix/$menu"
+            in_menu=yes
+        fi
     fi
-    for name in $all; do
-        say "$(mark "$bin/$name") bin/$name"
-    done >"$new"
+    {
+        for name in $all; do
+            say "$(mark "$bin/$name") bin/$name"
+        done
+        [ "$in_menu" != yes ] || say "$(mark "$prefix/$menu") $menu"
+    } >"$new"
     mv -f "$new" "$list"
 }
 
@@ -282,6 +315,7 @@ report() {
             say "Имя term занято, этот файл не тронут: $taken"
             say "Окно открывает команда omniterm. Внутри omni term работает."
         fi
+        [ "$in_menu" != yes ] || say "В меню программ появится omniterm."
     fi
     if [ -n "$broken" ]; then
         say "Внимание: omniterm здесь не запускается: $broken"
@@ -315,16 +349,16 @@ remove() {
         say "В $prefix ничего не установлено этим способом."
         return
     fi
-    for name in term omniterm omni; do
+    for name in "$menu" bin/term bin/omniterm bin/omni; do
         if is_ours "$name"; then
-            rm -f "${bin:?}/${name:?}"
-            say "Удалено: $bin/$name"
-        elif is_there "$bin/$name"; then
-            say "Не тронуто, это другой файл: $bin/$name"
+            rm -f "${prefix:?}/${name:?}"
+            say "Удалено: $prefix/$name"
+        elif is_there "$prefix/$name"; then
+            say "Не тронуто, это другой файл: $prefix/$name"
         fi
     done
     rm -f "${list:?}"
-    rmdir "$own" 2>/dev/null || :
+    rmdir "$own" "$prefix/${menu%/*}" 2>/dev/null || :
     say "Открытые окна и сессии работают дальше."
     for left in "${XDG_CONFIG_HOME:-${HOME:-}/.config}/omni" \
         "${XDG_DATA_HOME:-${HOME:-}/.local/share}/omni/find"; do

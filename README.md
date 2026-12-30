@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/mefoxdev/eomni-vide/main/install.sh
 wget -qO- https://raw.githubusercontent.com/mefoxdev/eomni-vide/main/install.sh | sh
 ```
 
-Скрипт скачает последний [выпуск](https://github.com/mefoxdev/eomni-vide/releases), сверит контрольную сумму и поставит `omni`, `omniterm` и `term` в `~/.local/bin`. Та же команда обновляет. Чужие файлы и настройки оболочки он не трогает, а `term` добавляет, только если такой команды ещё нет.
+Скрипт скачает последний [выпуск](https://github.com/mefoxdev/eomni-vide/releases), сверит контрольную сумму и поставит `omni`, `omniterm` и `term` в `~/.local/bin`, а omniterm добавит в меню программ. Та же команда обновляет. Чужие файлы и настройки оболочки он не трогает, а `term` добавляет, только если такой команды ещё нет.
 
 Ключи пишут после `sh -s --`, например для сервера, где окно не нужно:
 

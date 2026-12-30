@@ -172,6 +172,31 @@ fn a_file_of_somebody_else_is_not_touched() {
 }
 
 #[test]
+fn omniterm_is_in_the_menu_of_programs() {
+    const ENTRY: &str = "prefix/share/applications/omniterm.desktop";
+    let machine = Machine::new();
+    let (said, code) = machine.script(&[]);
+    assert!(code == 0 && said.contains("В меню программ"), "{said}");
+    let program = machine.root.join("prefix/bin/omniterm");
+    let line = format!("\nExec=\"{}\"\n", program.to_str().unwrap());
+    assert!(machine.read(ENTRY).contains(&line));
+
+    // without omniterm there is nothing to show
+    assert_eq!(machine.script(&["--only-omni"]).1, 0);
+    assert!(machine.names("prefix/share/applications").is_empty());
+
+    // a person may add a font to it, and then it is not ours any more
+    assert_eq!(machine.script(&[]).1, 0);
+    fs::write(machine.root.join(ENTRY), "changed").unwrap();
+    let (said, code) = machine.script(&[]);
+    assert!(code == 0 && !said.contains("В меню программ"), "{said}");
+    let (said, code) = machine.script(&["--remove"]);
+    assert!(code == 0 && said.contains("Не тронуто"), "{said}");
+    assert_eq!(machine.read(ENTRY), "changed");
+    assert!(machine.names("prefix/bin").is_empty());
+}
+
+#[test]
 fn the_name_term_is_taken_only_when_it_is_free() {
     let mut machine = Machine::new();
     // the shells of omni have a term of their own: it is not another one
